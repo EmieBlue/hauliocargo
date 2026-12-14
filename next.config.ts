@@ -1,20 +1,6 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /*
-   * TEMPORARY — remove when the first server feature lands.
-   *
-   * The landing page is entirely static: no next/image, no server actions, no
-   * route handlers, no cookies() or headers(). Exporting to plain files means
-   * Netlify serves it straight from the CDN with no Next.js runtime involved —
-   * worth having, because that runtime is documented against Next 13.5–15 and
-   * this project is on 16.3.4.
-   *
-   * Registration, booking or anything reading a request must delete this line;
-   * `next build` will fail loudly if a server feature is added while it stands.
-   */
-  output: "export",
-
   /* The floating dev badge sits over the hero and muddies design review. */
   devIndicators: false,
 
