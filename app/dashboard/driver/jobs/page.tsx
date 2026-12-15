@@ -19,6 +19,7 @@ import {
   completeTrip,
   declineJob,
   fetchAvailableJobs,
+  fetchBookingContact,
   fetchDeclinedJobIds,
   fetchJob,
   fetchMyJobs,
@@ -386,27 +387,21 @@ function JobDetailPanel({
   const [customer, setCustomer] = useState<{ first_name: string; last_name: string; phone: string } | null>(null);
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
 
-  // Only readable once this is the driver's own accepted job (RLS
-  // migration 015's cross-table exception) — for an open, unclaimed job
-  // there's no match between the two accounts yet. No reset-to-null guard
-  // needed here: JobDetailPanel is keyed by job.id, so switching jobs
-  // remounts it and this starts back at its initial null state.
+  // Only returns a match once this is the driver's own accepted job (the
+  // `contact` route 403s otherwise) — for an open, unclaimed job there's no
+  // match between the two accounts yet. No reset-to-null guard needed here:
+  // JobDetailPanel is keyed by job.id, so switching jobs remounts it and
+  // this starts back at its initial null state.
   useEffect(() => {
-    const supabase = getClient();
-    if (!supabase || !job.driver_id) return;
+    if (!job.driver_id) return;
     let cancelled = false;
-    supabase
-      .from("profiles")
-      .select("first_name, last_name, phone")
-      .eq("id", job.customer_id)
-      .single()
-      .then(({ data }) => {
-        if (!cancelled && data) setCustomer(data as { first_name: string; last_name: string; phone: string });
-      });
+    fetchBookingContact(job.id).then((result) => {
+      if (!cancelled && result.ok && result.data) setCustomer(result.data);
+    });
     return () => {
       cancelled = true;
     };
-  }, [job.driver_id, job.customer_id]);
+  }, [job.driver_id, job.id]);
 
   useEffect(() => {
     const supabase = getClient();

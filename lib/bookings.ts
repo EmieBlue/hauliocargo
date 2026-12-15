@@ -1,7 +1,6 @@
 "use client";
 
 import type { AuthResult } from "./auth";
-import { assistantCountValue, quotePrice, straightLineKm } from "./pricing";
 import { authEnabled, getClient } from "./supabase";
 
 export type BookingType = "move" | "send" | "receive";
@@ -34,6 +33,25 @@ export type BookingFields = {
 const NOT_CONFIGURED = "Booking is not available yet. Please check back shortly.";
 
 /**
+ * Every booking-lifecycle function below talks to the Neon-backed API
+ * routes under `app/api/bookings/**` instead of Supabase directly — the
+ * routes already reply in this exact `{ok:true,data}|{ok:false,message}`
+ * shape (see `lib/server/http.ts`'s `handle()`), so this just forwards it.
+ */
+async function apiFetch<T>(input: string, init?: RequestInit): Promise<AuthResult<T>> {
+  try {
+    const res = await fetch(input, {
+      ...init,
+      headers: { "Content-Type": "application/json", ...init?.headers },
+    });
+    return (await res.json()) as AuthResult<T>;
+  } catch (error) {
+    console.error(`request to ${input} failed`, error);
+    return { ok: false, message: "That didn't go through. Please try again." };
+  }
+}
+
+/**
  * Saves a booking request against the signed-in customer. Same shape used by
  * all three booking types (move/send/receive) — see `supabase/005_bookings.sql`.
  * No pricing or driver-matching yet; this only records what the customer
@@ -43,45 +61,10 @@ export async function createBooking(
   type: BookingType,
   fields: BookingFields,
 ): Promise<AuthResult<string>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { data, error } = await supabase
-    .from("bookings")
-    .insert({
-      customer_id: user.id,
-      booking_type: type,
-      pickup_location: fields.pickupLocation.trim(),
-      dropoff_location: fields.dropoffLocation.trim(),
-      pickup_lng: fields.pickupCenter?.[0] ?? null,
-      pickup_lat: fields.pickupCenter?.[1] ?? null,
-      dropoff_lng: fields.dropoffCenter?.[0] ?? null,
-      dropoff_lat: fields.dropoffCenter?.[1] ?? null,
-      scheduled_for: fields.scheduledFor,
-      cargo_description: fields.cargoDescription.trim(),
-      vehicle_size: fields.vehicleSize,
-      vehicle_category: fields.vehicleCategory,
-      cargo_photo_url: fields.cargoPhotoUrl ?? null,
-      loading_assistants: fields.loadingAssistants ?? null,
-      distance_km: fields.distanceKm ?? null,
-      estimated_price: fields.estimatedPrice ?? null,
-      cargo_weight_kg: fields.cargoWeightKg ?? null,
-      cargo_volume_m3: fields.cargoVolumeM3 ?? null,
-    })
-    .select("id")
-    .single();
-  if (error) {
-    console.error("booking failed", error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-
-  return { ok: true, data: data.id };
+  return apiFetch<string>("/api/bookings", {
+    method: "POST",
+    body: JSON.stringify({ type, fields }),
+  });
 }
 
 /**
@@ -92,25 +75,7 @@ export async function createBooking(
  * because location sharing (028) is opt-in and the driver could turn it off.
  */
 export async function confirmCustomerDeparture(bookingId: string): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { error } = await supabase
-    .from("bookings")
-    .update({ customer_confirmed_departure_at: new Date().toISOString() })
-    .eq("id", bookingId)
-    .eq("customer_id", user.id);
-  if (error) {
-    console.error("confirm customer departure failed", error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-  return { ok: true, data: undefined };
+  return apiFetch(`/api/bookings/${bookingId}/confirm-departure`, { method: "POST" });
 }
 
 /**
@@ -231,103 +196,38 @@ export const JOB_COLUMNS =
   "id, pickup_location, dropoff_location, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, scheduled_for, cargo_description, vehicle_category, vehicle_size, loading_assistants, cargo_photo_url, distance_km, estimated_price, final_price, price_change_reason, cargo_weight_kg, cargo_volume_m3, status, driver_id, customer_id, customer_confirmed_departure_at";
 
 /**
- * Open jobs any verified driver can claim. RLS already scopes this to
- * pending, unclaimed bookings for a verified driver (see migration 015) —
- * the `.eq`/`.is` here are belt-and-suspenders, not what's actually doing
- * the restricting.
+ * Open jobs any verified driver can claim. Scoped server-side to pending,
+ * unclaimed bookings for a verified driver (see `lib/server/bookings.ts`'s
+ * `fetchAvailableJobs`, replacing migration 015's RLS).
  */
 export async function fetchAvailableJobs(): Promise<AuthResult<JobRow[]>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const { data, error } = await supabase
-    .from("bookings")
-    .select(JOB_COLUMNS)
-    .is("driver_id", null)
-    .eq("status", "pending")
-    .order("created_at", { ascending: false });
-  if (error) {
-    console.error("fetch available jobs failed", error);
-    return { ok: false, message: "Couldn't load available jobs. Please try again." };
-  }
-  return { ok: true, data: data as JobRow[] };
+  return apiFetch<JobRow[]>("/api/bookings/available");
 }
 
 /** The signed-in driver's own accepted/in-progress/completed jobs. */
 export async function fetchMyJobs(): Promise<AuthResult<JobRow[]>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { data, error } = await supabase
-    .from("bookings")
-    .select(JOB_COLUMNS)
-    .eq("driver_id", user.id)
-    .order("created_at", { ascending: false });
-  if (error) {
-    console.error("fetch my jobs failed", error);
-    return { ok: false, message: "Couldn't load your jobs. Please try again." };
-  }
-  return { ok: true, data: data as JobRow[] };
+  return apiFetch<JobRow[]>("/api/bookings/mine");
 }
 
 /**
- * One job's full row, for the detail view — the same RLS as the two list
- * fetches above (migration 015): a verified driver can load an open
- * pending job or one that's already theirs, nothing else.
+ * One job's full row, for the detail view — same role-branching check as
+ * the two list fetches above (migration 015 for a driver; the customer and
+ * admin branches are new in `fetchJobForViewer`, since this is also used by
+ * the customer's own booking-detail page now).
  */
 export async function fetchJob(bookingId: string): Promise<AuthResult<JobRow | null>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const { data, error } = await supabase.from("bookings").select(JOB_COLUMNS).eq("id", bookingId).maybeSingle();
-  if (error) {
-    console.error("fetch job failed", error);
-    return { ok: false, message: "Couldn't load that job. Please try again." };
-  }
-  return { ok: true, data: (data as JobRow | null) ?? null };
+  return apiFetch<JobRow | null>(`/api/bookings/${bookingId}`);
 }
 
 /**
  * Claims an open job — a conditional update (only if still pending and
  * unclaimed) so two drivers racing for the same job can't both win: the
- * first request to land satisfies the `.eq`/`.is` filters and succeeds,
- * the second finds zero matching rows and comes back empty rather than
+ * first request to land satisfies the route's own `where` clause and
+ * succeeds, the second finds zero matching rows and 409s instead of
  * overwriting the first driver's claim.
  */
 export async function acceptJob(bookingId: string): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { data, error } = await supabase
-    .from("bookings")
-    .update({ driver_id: user.id, status: "confirmed" })
-    .eq("id", bookingId)
-    .eq("status", "pending")
-    .is("driver_id", null)
-    .select("id")
-    .maybeSingle();
-  if (error) {
-    console.error("accept job failed", error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-  if (!data) {
-    return { ok: false, message: "This job was just taken by another driver." };
-  }
-  return { ok: true, data: undefined };
+  return apiFetch(`/api/bookings/${bookingId}/accept`, { method: "POST" });
 }
 
 const NEXT_STATUS: Partial<Record<BookingStatus, BookingStatus>> = {
@@ -342,120 +242,47 @@ const NEXT_STATUS: Partial<Record<BookingStatus, BookingStatus>> = {
  * through `completeTrip` instead — it also finalizes the price.
  */
 export async function advanceJob(bookingId: string, currentStatus: BookingStatus): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const next = NEXT_STATUS[currentStatus];
-  if (!next) return { ok: false, message: "This job can't move forward from here." };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { error } = await supabase
-    .from("bookings")
-    .update({ status: next })
-    .eq("id", bookingId)
-    .eq("driver_id", user.id);
-  if (error) {
-    console.error("advance job failed", error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-  return { ok: true, data: undefined };
+  if (!NEXT_STATUS[currentStatus]) return { ok: false, message: "This job can't move forward from here." };
+  return apiFetch(`/api/bookings/${bookingId}/advance`, {
+    method: "POST",
+    body: JSON.stringify({ currentStatus }),
+  });
 }
-
-// Not a number with special significance — a reasonable starting point for
-// "the trip ran meaningfully longer than planned," easy to tune later.
-const DISTANCE_OVERRUN_THRESHOLD = 1.15;
 
 /**
  * Ends the trip — heading_to_dropoff → completed, the one status transition
  * that isn't a plain `advanceJob` step, since it also finalizes the price.
  *
- * The price is never typed in by the driver: this sums the actual distance
- * traveled from the trip's own location pings (migration 028,
- * `straightLineKm` between consecutive pings) and compares it to the
- * original estimate. Only over the threshold does it recompute the price —
- * with the real distance, through the exact same `quotePrice` formula the
- * original estimate used — and write its own reason. Necessarily
- * approximate: it only sees distance for however much of the trip actually
- * had location sharing on, so it can undercount distance (and so
- * under-adjust price), never overcount into an accidental overcharge.
+ * The price is never typed in by the driver: `lib/server/bookings.ts`'s
+ * `completeTrip` sums the actual distance traveled from the trip's own
+ * location pings (migration 028, `straightLineKm` between consecutive
+ * pings) and compares it to the original estimate server-side, using the
+ * job row it fetches itself rather than trusting the one already loaded in
+ * this page's React state — same hardening reasoning as `submitDriverRating`.
  */
 export async function completeTrip(job: JobRow): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { data: pings, error: pingsError } = await supabase
-    .from("booking_locations")
-    .select("lat, lng, recorded_at")
-    .eq("booking_id", job.id)
-    .order("recorded_at", { ascending: true });
-  if (pingsError) console.error("fetch trip pings failed", pingsError);
-
-  let finalPrice: number | null = null;
-  let reason: string | null = null;
-
-  if (pings && pings.length >= 2 && job.distance_km != null && job.estimated_price != null) {
-    let actualKm = 0;
-    for (let i = 1; i < pings.length; i++) {
-      actualKm += straightLineKm([pings[i - 1].lng, pings[i - 1].lat], [pings[i].lng, pings[i].lat]);
-    }
-    if (actualKm > job.distance_km * DISTANCE_OVERRUN_THRESHOLD) {
-      const assistants = assistantCountValue(job.loading_assistants);
-      finalPrice = quotePrice(actualKm, assistants, job.vehicle_size, job.cargo_weight_kg ?? 0, job.cargo_volume_m3 ?? 0);
-      const percentOver = Math.round(((actualKm - job.distance_km) / job.distance_km) * 100);
-      reason = `Trip covered about ${percentOver}% more distance than estimated (traffic or a longer route).`;
-    }
-  }
-
-  const { error } = await supabase
-    .from("bookings")
-    .update({ status: "completed", final_price: finalPrice, price_change_reason: reason })
-    .eq("id", job.id)
-    .eq("driver_id", user.id);
-  if (error) {
-    console.error("complete trip failed", error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-  return { ok: true, data: undefined };
+  return apiFetch(`/api/bookings/${job.id}/complete`, { method: "POST" });
 }
 
 /**
- * The display fields worth keeping a copy of when a driver declines or
- * cancels a job — once another driver later accepts that booking,
- * migration 015's own-job-only SELECT policy means the original driver
- * loses read access to the live row, so their own history needs its own
+ * The display fields `lib/server/bookings.ts` snapshots when a driver
+ * declines or cancels a job — once another driver later accepts that
+ * booking, the original driver loses read access to the live row (same
+ * open-or-own check as `fetchJob`), so their own history needs its own
  * copy rather than a join back to `bookings`.
  */
-function jobSnapshot(job: JobRow) {
-  return {
-    pickup_location: job.pickup_location,
-    dropoff_location: job.dropoff_location,
-    cargo_description: job.cargo_description,
-    vehicle_size: job.vehicle_size,
-    vehicle_category: job.vehicle_category,
-    scheduled_for: job.scheduled_for,
-  };
-}
-
-export type HistoryRow = ReturnType<typeof jobSnapshot> & {
+export type HistoryRow = {
   id: string;
   booking_id: string;
   reasons: string[];
+  pickup_location: string;
+  dropoff_location: string;
+  cargo_description: string;
+  vehicle_size: string;
+  vehicle_category: string;
+  scheduled_for: string | null;
   created_at: string;
 };
-
-const HISTORY_COLUMNS =
-  "id, booking_id, reasons, pickup_location, dropoff_location, cargo_description, vehicle_size, vehicle_category, scheduled_for, created_at";
 
 /**
  * Records why the signed-in driver declined an open job — never touches
@@ -464,42 +291,15 @@ const HISTORY_COLUMNS =
  * snapshot columns).
  */
 export async function declineJob(job: JobRow, reasons: string[]): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { error } = await supabase
-    .from("job_declines")
-    .insert({ booking_id: job.id, driver_id: user.id, reasons, ...jobSnapshot(job) });
-  if (error) {
-    console.error("decline job failed", error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-  return { ok: true, data: undefined };
+  return apiFetch(`/api/bookings/${job.id}/decline`, {
+    method: "POST",
+    body: JSON.stringify({ reasons }),
+  });
 }
 
 /** The signed-in driver's own declined booking ids — used to filter them out of the available list. */
 export async function fetchDeclinedJobIds(): Promise<AuthResult<string[]>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { data, error } = await supabase.from("job_declines").select("booking_id").eq("driver_id", user.id);
-  if (error) {
-    console.error("fetch declined jobs failed", error);
-    return { ok: false, message: "Couldn't load your declined jobs. Please try again." };
-  }
-  return { ok: true, data: (data ?? []).map((row) => row.booking_id as string) };
+  return apiFetch<string[]>("/api/bookings/declined");
 }
 
 /**
@@ -509,79 +309,20 @@ export async function fetchDeclinedJobIds(): Promise<AuthResult<string[]>> {
  * See supabase/017_job_cancellations.sql.
  */
 export async function cancelJob(job: JobRow, reasons: string[]): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { error } = await supabase
-    .from("bookings")
-    .update({ driver_id: null, status: "pending" })
-    .eq("id", job.id)
-    .eq("driver_id", user.id);
-  if (error) {
-    console.error("cancel job failed", error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-
-  // The cancel itself already took effect — recording why is secondary,
-  // so a failure here is logged, not surfaced as the whole action failing.
-  const { error: logError } = await supabase
-    .from("job_cancellations")
-    .insert({ booking_id: job.id, driver_id: user.id, reasons, ...jobSnapshot(job) });
-  if (logError) console.error("log job cancellation failed", logError);
-
-  return { ok: true, data: undefined };
+  return apiFetch(`/api/bookings/${job.id}/cancel`, {
+    method: "POST",
+    body: JSON.stringify({ reasons }),
+  });
 }
 
 /** The signed-in driver's own declined jobs, most recent first. */
 export async function fetchDeclineHistory(): Promise<AuthResult<HistoryRow[]>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { data, error } = await supabase
-    .from("job_declines")
-    .select(HISTORY_COLUMNS)
-    .eq("driver_id", user.id)
-    .order("created_at", { ascending: false });
-  if (error) {
-    console.error("fetch decline history failed", error);
-    return { ok: false, message: "Couldn't load your decline history. Please try again." };
-  }
-  return { ok: true, data: data as HistoryRow[] };
+  return apiFetch<HistoryRow[]>("/api/bookings/declined/history");
 }
 
 /** The signed-in driver's own cancelled jobs, most recent first. */
 export async function fetchCancellationHistory(): Promise<AuthResult<HistoryRow[]>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { data, error } = await supabase
-    .from("job_cancellations")
-    .select(HISTORY_COLUMNS)
-    .eq("driver_id", user.id)
-    .order("created_at", { ascending: false });
-  if (error) {
-    console.error("fetch cancellation history failed", error);
-    return { ok: false, message: "Couldn't load your cancellation history. Please try again." };
-  }
-  return { ok: true, data: data as HistoryRow[] };
+  return apiFetch<HistoryRow[]>("/api/bookings/cancelled/history");
 }
 
 // ---------------------------------------------------------------------------
@@ -590,78 +331,44 @@ export async function fetchCancellationHistory(): Promise<AuthResult<HistoryRow[
 
 /**
  * Submitted by the customer once a booking is completed — one rating per
- * booking (see supabase/018_driver_ratings.sql). `driverId` is the
- * booking's own `driver_id`; the insert policy checks it actually matches.
+ * booking (see supabase/018_driver_ratings.sql). `driverId` is no longer a
+ * caller-supplied argument: `lib/server/bookings.ts` derives it from the
+ * booking row itself, since there's no RLS left to catch a forged value.
  */
 export async function submitDriverRating(
   bookingId: string,
-  driverId: string,
   stars: number,
   comment: string | null,
 ): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const { error } = await supabase.from("driver_ratings").insert({
-    booking_id: bookingId,
-    driver_id: driverId,
-    customer_id: user.id,
-    stars,
-    comment: comment?.trim() || null,
+  return apiFetch(`/api/bookings/${bookingId}/rating`, {
+    method: "POST",
+    body: JSON.stringify({ stars, comment: comment?.trim() || null }),
   });
-  if (error) {
-    console.error("submit driver rating failed", error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-  return { ok: true, data: undefined };
 }
 
 /** Whether the signed-in customer has already rated this booking — so the form doesn't show twice. */
 export async function fetchBookingRating(bookingId: string): Promise<AuthResult<{ stars: number } | null>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const { data, error } = await supabase
-    .from("driver_ratings")
-    .select("stars")
-    .eq("booking_id", bookingId)
-    .maybeSingle();
-  if (error) {
-    console.error("fetch booking rating failed", error);
-    return { ok: false, message: "Couldn't check your rating. Please try again." };
-  }
-  return { ok: true, data: data as { stars: number } | null };
+  return apiFetch<{ stars: number } | null>(`/api/bookings/${bookingId}/rating`);
 }
 
 export type RatingSummary = { average: number | null; count: number };
 
 /** The signed-in driver's own average rating, computed from their own ratings. */
 export async function fetchDriverRatingSummary(): Promise<AuthResult<RatingSummary>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
+  return apiFetch<RatingSummary>("/api/driver/rating-summary");
+}
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
+export type BookingContact = { first_name: string; last_name: string; phone: string };
 
-  const { data, error } = await supabase.from("driver_ratings").select("stars").eq("driver_id", user.id);
-  if (error) {
-    console.error("fetch driver rating summary failed", error);
-    return { ok: false, message: "Couldn't load your rating. Please try again." };
-  }
-  const rows = (data ?? []) as { stars: number }[];
-  if (rows.length === 0) return { ok: true, data: { average: null, count: 0 } };
-  const average = rows.reduce((sum, row) => sum + row.stars, 0) / rows.length;
-  return { ok: true, data: { average, count: rows.length } };
+/**
+ * Whichever party is asking (customer or driver), the *other* party's
+ * name/phone for this booking — replaces the two one-off `profiles`
+ * lookups that used to live directly on the driver Jobs and customer
+ * bookings pages (migration 015's cross-table "assigned party reads
+ * matched profile" policies).
+ */
+export async function fetchBookingContact(bookingId: string): Promise<AuthResult<BookingContact | null>> {
+  return apiFetch<BookingContact | null>(`/api/bookings/${bookingId}/contact`);
 }
 
 export type MatchedDriverVehicle = {
@@ -675,23 +382,12 @@ export type MatchedDriverVehicle = {
 
 /**
  * A matched customer's narrow peek at their driver's truck — make, model,
- * color, registration, type, nothing else. Goes through the
- * `get_matched_driver_vehicle` RPC (migration 021) rather than a direct
- * `driver_applications` select, since that table has no customer-facing
- * policy at all (it also holds the driver's licence number/birthdate).
+ * color, registration, type, nothing else. Replaces the
+ * `get_matched_driver_vehicle` RPC (migration 021) with a plain join,
+ * done server-side in `lib/server/bookings.ts`'s `fetchMatchedVehicle`.
  */
 export async function fetchMatchedDriverVehicle(bookingId: string): Promise<AuthResult<MatchedDriverVehicle | null>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const { data, error } = await supabase.rpc("get_matched_driver_vehicle", { p_booking_id: bookingId });
-  if (error) {
-    console.error("fetch matched driver vehicle failed", error);
-    return { ok: false, message: "Couldn't load the driver's vehicle details." };
-  }
-  const rows = (data ?? []) as MatchedDriverVehicle[];
-  return { ok: true, data: rows[0] ?? null };
+  return apiFetch<MatchedDriverVehicle | null>(`/api/bookings/${bookingId}/vehicle`);
 }
 
 // ---------------------------------------------------------------------------

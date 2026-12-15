@@ -1,8 +1,8 @@
 import "server-only";
-import type { BookingFields, BookingStatus, BookingType, JobRow } from "@/lib/bookings";
+import type { BookingFields, BookingStatus, BookingType, HistoryRow, JobRow, MatchedDriverVehicle } from "@/lib/bookings";
 import { sql } from "@/lib/db";
 import { assistantCountValue, quotePrice, straightLineKm } from "@/lib/pricing";
-import { ApiError } from "./auth";
+import { ApiError, assertVerifiedDriver, type Profile } from "./auth";
 
 /**
  * Neon-backed port of the core booking lifecycle from `lib/bookings.ts`
@@ -91,6 +91,83 @@ export async function fetchOwnJob(driverId: string, bookingId: string): Promise<
     where id = ${bookingId} and driver_id = ${driverId}
   `;
   return (rows[0] as JobRow) ?? null;
+}
+
+/**
+ * Generalizes `fetchJob` to every role, for `GET /api/bookings/[id]` — the
+ * customer's own booking-detail page needs this same row, just through a
+ * different check than the driver's open-or-own one (migration 015 scoped
+ * the original RLS to "customer, driver or admin", not just drivers).
+ */
+export async function fetchJobForViewer(profile: Profile, bookingId: string): Promise<JobRow | null> {
+  if (profile.role === "driver") {
+    await assertVerifiedDriver(profile);
+    return fetchJob(profile.userId, bookingId);
+  }
+  if (profile.role === "customer") {
+    const rows = await sql`
+      select ${sql.unsafe(JOB_COLUMNS_SQL)} from public.bookings
+      where id = ${bookingId} and customer_id = ${profile.userId}
+    `;
+    return (rows[0] as JobRow) ?? null;
+  }
+  // admin — no restriction, same as migration 015's is_admin() clause.
+  const rows = await sql`select ${sql.unsafe(JOB_COLUMNS_SQL)} from public.bookings where id = ${bookingId}`;
+  return (rows[0] as JobRow) ?? null;
+}
+
+/** Shared by the contact/vehicle/rating checks below — all of them need to know who's actually on the booking before saying anything about it. */
+async function fetchBookingParties(bookingId: string): Promise<{ customer_id: string; driver_id: string | null; status: BookingStatus }> {
+  const rows = await sql`select customer_id, driver_id, status from public.bookings where id = ${bookingId}`;
+  if (rows.length === 0) throw new ApiError(404, "Booking not found.");
+  return rows[0] as { customer_id: string; driver_id: string | null; status: BookingStatus };
+}
+
+export type BookingContact = { first_name: string; last_name: string; phone: string };
+
+/**
+ * Unifies two one-off Supabase lookups that used to live directly on each
+ * page (the driver's need for the customer's contact info, the customer's
+ * need for the driver's) into one: whichever party is asking, return the
+ * *other* party's name/phone. Replaces migration 015's cross-table
+ * "assigned party reads matched profile" policies.
+ */
+export async function fetchBookingContact(profile: Profile, bookingId: string): Promise<BookingContact | null> {
+  const { customer_id, driver_id } = await fetchBookingParties(bookingId);
+
+  let otherId: string | null;
+  if (profile.userId === customer_id) otherId = driver_id;
+  else if (driver_id && profile.userId === driver_id) otherId = customer_id;
+  else throw new ApiError(403, "Not authorized for this booking.");
+
+  if (!otherId) return null;
+  const rows = await sql`select first_name, last_name, phone from public.profiles where id = ${otherId}`;
+  return (rows[0] as BookingContact) ?? null;
+}
+
+/** Replaces the `get_matched_driver_vehicle` RPC (migration 021) with a plain join — the RPC's own `security definer` body did this same `auth.uid()` check internally. */
+export async function fetchMatchedVehicle(profile: Profile, bookingId: string): Promise<MatchedDriverVehicle | null> {
+  const { customer_id, driver_id } = await fetchBookingParties(bookingId);
+  if (profile.userId !== customer_id && profile.userId !== driver_id) {
+    throw new ApiError(403, "Not authorized for this booking.");
+  }
+  if (!driver_id) return null;
+
+  const rows = await sql`
+    select vehicle_make, vehicle_model, vehicle_year, vehicle_color, vehicle_registration_no, vehicle_type
+    from public.driver_applications where profile_id = ${driver_id}
+  `;
+  return (rows[0] as MatchedDriverVehicle) ?? null;
+}
+
+/** Replaces migration 030's `customer_id = auth.uid()` update policy — informational only, doesn't touch `status`. */
+export async function confirmCustomerDeparture(customerId: string, bookingId: string): Promise<void> {
+  const rows = await sql`
+    update public.bookings set customer_confirmed_departure_at = now()
+    where id = ${bookingId} and customer_id = ${customerId}
+    returning id
+  `;
+  if (rows.length === 0) throw new ApiError(404, "Booking not found.");
 }
 
 /** Conditional claim — the WHERE clause is the race guard: first request to land wins. */
@@ -236,4 +313,72 @@ export async function cancelJob(driverId: string, job: JobRow, reasons: string[]
     // The cancel itself already took effect — recording why is secondary.
     console.error("log job cancellation failed", err);
   }
+}
+
+const HISTORY_COLUMNS_SQL = `
+  id, booking_id, reasons, pickup_location, dropoff_location,
+  cargo_description, vehicle_size, vehicle_category, scheduled_for, created_at
+`;
+
+export async function fetchDeclineHistory(driverId: string): Promise<HistoryRow[]> {
+  const rows = await sql`
+    select ${sql.unsafe(HISTORY_COLUMNS_SQL)} from public.job_declines
+    where driver_id = ${driverId} order by created_at desc
+  `;
+  return rows as HistoryRow[];
+}
+
+export async function fetchCancellationHistory(driverId: string): Promise<HistoryRow[]> {
+  const rows = await sql`
+    select ${sql.unsafe(HISTORY_COLUMNS_SQL)} from public.job_cancellations
+    where driver_id = ${driverId} order by created_at desc
+  `;
+  return rows as HistoryRow[];
+}
+
+// ---------------------------------------------------------------------------
+// Driver ratings — replaces supabase/018_driver_ratings.sql
+// ---------------------------------------------------------------------------
+
+/**
+ * Submitted by the customer once a booking is completed. `driverId` is no
+ * longer a client-supplied argument (unlike the Supabase version, which
+ * trusted the caller and let the insert policy catch a mismatch) — it's
+ * read off the booking row itself, same hardening reasoning as
+ * `completeTrip`. Replicates the insert policy's three checks: the caller
+ * really is this booking's customer, it really has this driver assigned,
+ * and it's actually completed.
+ */
+export async function submitDriverRating(
+  customerId: string,
+  bookingId: string,
+  stars: number,
+  comment: string | null,
+): Promise<void> {
+  const { customer_id, driver_id, status } = await fetchBookingParties(bookingId);
+  if (customer_id !== customerId) throw new ApiError(403, "Not authorized for this booking.");
+  if (!driver_id) throw new ApiError(400, "This booking has no assigned driver yet.");
+  if (status !== "completed") throw new ApiError(400, "This booking isn't completed yet.");
+
+  await sql`
+    insert into public.driver_ratings (booking_id, driver_id, customer_id, stars, comment)
+    values (${bookingId}, ${driver_id}, ${customerId}, ${stars}, ${comment})
+  `;
+}
+
+/** Whether this booking has been rated — readable by either party, same as migration 018's two SELECT policies. */
+export async function fetchBookingRating(profile: Profile, bookingId: string): Promise<{ stars: number } | null> {
+  const rows = await sql`
+    select stars from public.driver_ratings
+    where booking_id = ${bookingId} and (customer_id = ${profile.userId} or driver_id = ${profile.userId})
+  `;
+  return (rows[0] as { stars: number }) ?? null;
+}
+
+/** The signed-in driver's own average rating. */
+export async function fetchDriverRatingSummary(driverId: string): Promise<{ average: number | null; count: number }> {
+  const rows = await sql`select stars from public.driver_ratings where driver_id = ${driverId}`;
+  if (rows.length === 0) return { average: null, count: 0 };
+  const average = rows.reduce((sum, row) => sum + (row.stars as number), 0) / rows.length;
+  return { average, count: rows.length };
 }

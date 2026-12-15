@@ -1,11 +1,11 @@
-import { requireVerifiedDriver } from "@/lib/server/auth";
-import { fetchJob } from "@/lib/server/bookings";
+import { requireProfile } from "@/lib/server/auth";
+import { fetchJobForViewer } from "@/lib/server/bookings";
 import { handle } from "@/lib/server/http";
 
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   return handle(async () => {
-    const { userId } = await requireVerifiedDriver();
+    const profile = await requireProfile();
     const { id } = await params;
-    return fetchJob(userId, id);
+    return fetchJobForViewer(profile, id);
   });
 }

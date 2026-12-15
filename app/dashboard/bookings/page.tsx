@@ -13,9 +13,13 @@ import { Button } from "@/components/ui/Button";
 import {
   ACTIVE_TRANSIT_STATUSES,
   confirmCustomerDeparture,
+  fetchBookingContact,
   fetchBookingRating,
+  fetchJob,
   fetchMatchedDriverVehicle,
   submitDriverRating,
+  type BookingContact,
+  type JobRow,
   type MatchedDriverVehicle,
 } from "@/lib/bookings";
 import { cn } from "@/lib/cn";
@@ -47,35 +51,7 @@ type BookingStatus =
   | "completed"
   | "cancelled";
 
-type BookingRow = {
-  id: string;
-  pickup_location: string;
-  dropoff_location: string;
-  pickup_lat: number | null;
-  pickup_lng: number | null;
-  dropoff_lat: number | null;
-  dropoff_lng: number | null;
-  scheduled_for: string | null;
-  cargo_description: string;
-  vehicle_category: string;
-  vehicle_size: string;
-  loading_assistants: string | null;
-  cargo_photo_url: string | null;
-  distance_km: number | null;
-  estimated_price: number | null;
-  final_price: number | null;
-  price_change_reason: string | null;
-  cargo_weight_kg: number | null;
-  cargo_volume_m3: number | null;
-  status: BookingStatus;
-  driver_id: string | null;
-  customer_confirmed_departure_at: string | null;
-};
-
-const BOOKING_COLUMNS =
-  "id, pickup_location, dropoff_location, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, scheduled_for, cargo_description, vehicle_category, vehicle_size, loading_assistants, cargo_photo_url, distance_km, estimated_price, final_price, price_change_reason, cargo_weight_kg, cargo_volume_m3, status, driver_id, customer_confirmed_departure_at";
-
-type DriverRow = { first_name: string; last_name: string; phone: string; avatar_path: string | null };
+type BookingRow = JobRow;
 
 const PROGRESS_STEPS = [
   { status: "pending", label: "Requested" },
@@ -109,20 +85,11 @@ function BookingsContent() {
 
   useEffect(() => {
     if (!bookingId) return;
-    const supabase = getClient();
-    if (!supabase) return;
-
     let cancelled = false;
-    supabase
-      .from("bookings")
-      .select(BOOKING_COLUMNS)
-      .eq("id", bookingId)
-      .single()
-      .then(({ data, error }) => {
-        if (cancelled) return;
-        setFetched({ id: bookingId, row: error || !data ? null : (data as BookingRow) });
-      });
-
+    fetchJob(bookingId).then((result) => {
+      if (cancelled) return;
+      setFetched({ id: bookingId, row: result.ok ? result.data : null });
+    });
     return () => {
       cancelled = true;
     };
@@ -197,7 +164,7 @@ function BookingsContent() {
 
 function BookingDetailPanel({ booking }: { booking: BookingRow }) {
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
-  const [driver, setDriver] = useState<DriverRow | null>(null);
+  const [driver, setDriver] = useState<BookingContact | null>(null);
   const [driverAvatarUrl, setDriverAvatarUrl] = useState<string | null>(null);
   const [driverVehicle, setDriverVehicle] = useState<MatchedDriverVehicle | null>(null);
   const [truckPhotoUrl, setTruckPhotoUrl] = useState<string | null>(null);
@@ -231,9 +198,23 @@ function BookingDetailPanel({ booking }: { booking: BookingRow }) {
     };
   }, [booking.cargo_photo_url]);
 
-  // Readable once a driver has actually claimed this booking — RLS grants
-  // this one cross-table exception (see migration 015), not a general
-  // public-profile read.
+  // Only returns a match once a driver has actually claimed this booking
+  // (the `contact` route 403s otherwise, replacing migration 015's
+  // cross-table exception).
+  useEffect(() => {
+    if (!booking.driver_id) return;
+    let cancelled = false;
+    fetchBookingContact(booking.id).then((result) => {
+      if (!cancelled && result.ok && result.data) setDriver(result.data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [booking.id, booking.driver_id]);
+
+  // The driver's avatar photo — Storage-dependent signed URL, same
+  // pre-existing gap as the cargo photo above (not fixed this round; see
+  // the Phase 3 plan's "cargo-photo/avatar/document signed URLs" row).
   useEffect(() => {
     const driverId = booking.driver_id;
     const supabase = getClient();
@@ -242,21 +223,17 @@ function BookingDetailPanel({ booking }: { booking: BookingRow }) {
     let cancelled = false;
     supabase
       .from("profiles")
-      .select("first_name, last_name, phone, avatar_path")
+      .select("avatar_path")
       .eq("id", driverId)
       .single()
       .then(({ data }) => {
-        if (cancelled || !data) return;
-        const row = data as DriverRow;
-        setDriver(row);
-        if (row.avatar_path) {
-          supabase.storage
-            .from("avatars")
-            .createSignedUrl(row.avatar_path, 3600)
-            .then(({ data: signed }) => {
-              if (!cancelled && signed?.signedUrl) setDriverAvatarUrl(signed.signedUrl);
-            });
-        }
+        if (cancelled || !data?.avatar_path) return;
+        supabase.storage
+          .from("avatars")
+          .createSignedUrl(data.avatar_path, 3600)
+          .then(({ data: signed }) => {
+            if (!cancelled && signed?.signedUrl) setDriverAvatarUrl(signed.signedUrl);
+          });
       });
 
     return () => {
@@ -443,7 +420,7 @@ function BookingDetailPanel({ booking }: { booking: BookingRow }) {
             </div>
             {booking.status === "completed" && booking.driver_id ? (
               <div className="mt-4 border-t pt-4" style={{ borderColor: "rgba(0,0,0,0.08)" }}>
-                <RatingBox bookingId={booking.id} driverId={booking.driver_id} existingRating={existingRating} onRated={setExistingRating} />
+                <RatingBox bookingId={booking.id} existingRating={existingRating} onRated={setExistingRating} />
               </div>
             ) : null}
           </>
@@ -501,12 +478,10 @@ function BookingDetailPanel({ booking }: { booking: BookingRow }) {
 
 function RatingBox({
   bookingId,
-  driverId,
   existingRating,
   onRated,
 }: {
   bookingId: string;
-  driverId: string;
   existingRating: number | null | undefined;
   onRated: (stars: number) => void;
 }) {
@@ -541,7 +516,7 @@ function RatingBox({
     if (stars === 0 || submitting) return;
     setSubmitting(true);
     setError(null);
-    const result = await submitDriverRating(bookingId, driverId, stars, comment);
+    const result = await submitDriverRating(bookingId, stars, comment);
     setSubmitting(false);
     if (!result.ok) {
       setError(result.message);

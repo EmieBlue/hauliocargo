@@ -38,11 +38,12 @@ export async function requireProfile(): Promise<Profile> {
 /**
  * Replaces `supabase/015_bookings_driver_assignment.sql`'s verified-driver
  * check (`exists (select 1 from driver_applications where profile_id =
- * auth.uid() and status = 'verified')`), reused by every job-claiming/
- * advancing route.
+ * auth.uid() and status = 'verified')`). Split from `requireVerifiedDriver`
+ * so a route that already has a `Profile` (e.g. the generalized
+ * `GET /api/bookings/[id]`, which branches by role) can assert verification
+ * without a redundant `requireProfile()` round-trip.
  */
-export async function requireVerifiedDriver(): Promise<Profile> {
-  const profile = await requireProfile();
+export async function assertVerifiedDriver(profile: Profile): Promise<void> {
   if (profile.role !== "driver") throw new ApiError(403, "Driver account required.");
 
   const rows = await sql`
@@ -51,5 +52,10 @@ export async function requireVerifiedDriver(): Promise<Profile> {
   if (rows.length === 0 || rows[0].status !== "verified") {
     throw new ApiError(403, "Verified driver account required.");
   }
+}
+
+export async function requireVerifiedDriver(): Promise<Profile> {
+  const profile = await requireProfile();
+  await assertVerifiedDriver(profile);
   return profile;
 }
