@@ -13,7 +13,7 @@ import type { LocationPoint } from "@/components/dashboard/MoveMap";
 import { MoveMapPanel } from "@/components/dashboard/MoveMapPanel";
 import { TruckSizePicker } from "@/components/dashboard/TruckSizePicker";
 import { Button } from "@/components/ui/Button";
-import { analyzeCargoPhoto, createBooking, uploadCargoPhoto } from "@/lib/bookings";
+import { analyzeCargoPhoto, uploadCargoPhoto } from "@/lib/bookings";
 import { cn } from "@/lib/cn";
 import { CARGO_CATEGORIES, DEFAULT_TRUCK_SIZE, LOADING_ASSISTANT_COUNTS, ROUTES, TRUCK_SIZES, TRUCK_SPECS } from "@/lib/site";
 import { assistantCountValue, assistantFee, formatPrice, PRICING, quotePrice } from "@/lib/pricing";
@@ -220,22 +220,33 @@ export default function MoveWithYouPage() {
       if (uploadResult.ok) cargoPhotoUrl = uploadResult.data;
     }
 
-    const result = await createBooking("move", {
-      pickupLocation,
-      dropoffLocation,
-      cargoDescription,
-      vehicleCategory,
-      vehicleSize,
-      cargoPhotoUrl,
-      loadingAssistants: needsAssistant === "yes" ? assistantCount : null,
-      pickupCenter: pickupPoint?.center ?? null,
-      distanceKm: routeKm,
-      estimatedPrice: estimatedTotal,
-      cargoWeightKg: cargoWeightNum,
-      cargoVolumeM3: cargoVolumeNum,
-      dropoffCenter: dropoffPoint?.center ?? null,
-      scheduledFor: when === "later" ? new Date(scheduledFor).toISOString() : null,
+    // Neon-backed, via lib/server/bookings.ts — the one Supabase call this
+    // page no longer makes. analyzeCargoPhoto/uploadCargoPhoto above stay on
+    // Supabase for now (cargo-photo Storage/AI is a later phase).
+    const res = await fetch("/api/bookings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "move",
+        fields: {
+          pickupLocation,
+          dropoffLocation,
+          cargoDescription,
+          vehicleCategory,
+          vehicleSize,
+          cargoPhotoUrl,
+          loadingAssistants: needsAssistant === "yes" ? assistantCount : null,
+          pickupCenter: pickupPoint?.center ?? null,
+          distanceKm: routeKm,
+          estimatedPrice: estimatedTotal,
+          cargoWeightKg: cargoWeightNum,
+          cargoVolumeM3: cargoVolumeNum,
+          dropoffCenter: dropoffPoint?.center ?? null,
+          scheduledFor: when === "later" ? new Date(scheduledFor).toISOString() : null,
+        },
+      }),
     });
+    const result: { ok: true; data: string } | { ok: false; message: string } = await res.json();
     setSubmitting(false);
 
     if (!result.ok) {

@@ -53,13 +53,13 @@ function RegisterContent() {
   const role: Role | null = roleParam === "customer" || roleParam === "driver" ? roleParam : null;
 
   // Hard navigation throughout this component, not router.push/Link — see
-  // Button.tsx's own comment: the site's client-side router is currently broken.
-  function afterCustomerSignup(email: string) {
-    window.location.assign(`${ROUTES.verify}?email=${encodeURIComponent(email)}&purpose=signup&role=customer`);
-  }
-
-  function afterDriverSignup(email: string) {
-    window.location.assign(`${ROUTES.verify}?email=${encodeURIComponent(email)}&purpose=signup&role=driver`);
+  // Button.tsx's own comment: the site's client-side router is currently
+  // broken. Both forms have already stashed their profile fields in
+  // sessionStorage (see lib/auth.ts's PENDING_*_KEY) — the account page's
+  // <SignUp> collects credentials next, then /register/complete reads the
+  // stashed fields back and writes the profile.
+  function afterProfileFieldsCollected() {
+    window.location.assign("/register/account");
   }
 
   const copy = role ? COPY[role] : COPY.customer;
@@ -123,9 +123,9 @@ function RegisterContent() {
           </a>
 
           {role === "customer" ? (
-            <CustomerRegisterForm onSubmitted={afterCustomerSignup} />
+            <CustomerRegisterForm onSubmitted={afterProfileFieldsCollected} />
           ) : (
-            <DriverRegisterForm onSubmitted={afterDriverSignup} />
+            <DriverRegisterForm onSubmitted={afterProfileFieldsCollected} />
           )}
         </div>
       )}

@@ -1,26 +1,19 @@
 "use client";
 
-import { Loader2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { Checkbox } from "@/components/auth/Checkbox";
-import { PasswordField } from "@/components/auth/PasswordField";
-import { PasswordRequirements } from "@/components/auth/PasswordRequirements";
 import { TextField } from "@/components/auth/TextField";
 import { Button } from "@/components/ui/Button";
-import { PENDING_DRIVER_PROFILE_KEY, signUpDriver } from "@/lib/auth";
+import { PENDING_DRIVER_PROFILE_KEY } from "@/lib/auth";
 import { cn } from "@/lib/cn";
 import { ROUTES } from "@/lib/site";
 import { useTheme } from "@/lib/useTheme";
-import { isValidEmail, passwordMeetsRequirements } from "@/lib/validation";
 
 type Fields = {
   firstName: string;
   lastName: string;
   phone: string;
-  email: string;
   dateOfBirth: string;
-  password: string;
-  confirmPassword: string;
   licenseNumber: string;
   vehicleType: string;
   vehicleMake: string;
@@ -35,10 +28,7 @@ const EMPTY: Fields = {
   firstName: "",
   lastName: "",
   phone: "",
-  email: "",
   dateOfBirth: "",
-  password: "",
-  confirmPassword: "",
   licenseNumber: "",
   vehicleType: "",
   vehicleMake: "",
@@ -49,71 +39,26 @@ const EMPTY: Fields = {
   vehicleColor: "",
 };
 
-export function DriverRegisterForm({
-  onSubmitted,
-}: {
-  onSubmitted: (email: string) => void;
-}) {
+/**
+ * Same role as `CustomerRegisterForm` for the driver path — collects
+ * everything except the credentials, which now belong to Clerk's `<SignUp>`
+ * on `/register/account`. Stashed in `sessionStorage` for
+ * `/register/complete` to read back and write once a session exists.
+ */
+export function DriverRegisterForm({ onSubmitted }: { onSubmitted: () => void }) {
   const [theme] = useTheme();
   const [fields, setFields] = useState<Fields>(EMPTY);
   const [agreed, setAgreed] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   function set<K extends keyof Fields>(key: K, value: Fields[K]) {
     setFields((prev) => ({ ...prev, [key]: value }));
   }
 
-  async function handleSubmit(event: FormEvent) {
+  function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (submitting) return;
-    setError(null);
 
-    if (!isValidEmail(fields.email)) {
-      setError("Please enter a valid email address.");
-      return;
-    }
-    if (!passwordMeetsRequirements(fields.password)) {
-      setError("Password must meet all the requirements listed below.");
-      return;
-    }
-    if (fields.password !== fields.confirmPassword) {
-      setError("Passwords do not match.");
-      return;
-    }
-
-    setSubmitting(true);
-    const result = await signUpDriver(fields);
-    setSubmitting(false);
-
-    if (!result.ok) {
-      setError(result.message);
-      return;
-    }
-
-    // profiles/driver_applications can't be written yet — no session until
-    // the OTP code is verified. The verify screen reads these back once it
-    // is, the same way the customer path already does. Built explicitly
-    // (not a password/confirmPassword omit) so a password never ends up in
-    // sessionStorage even if a field gets added to `Fields` later.
-    sessionStorage.setItem(
-      PENDING_DRIVER_PROFILE_KEY,
-      JSON.stringify({
-        firstName: fields.firstName,
-        lastName: fields.lastName,
-        phone: fields.phone,
-        dateOfBirth: fields.dateOfBirth,
-        licenseNumber: fields.licenseNumber,
-        vehicleType: fields.vehicleType,
-        vehicleMake: fields.vehicleMake,
-        vehicleModel: fields.vehicleModel,
-        vehicleYear: fields.vehicleYear,
-        vehicleRegistrationNo: fields.vehicleRegistrationNo,
-        vehicleCapacity: fields.vehicleCapacity,
-        vehicleColor: fields.vehicleColor,
-      }),
-    );
-    onSubmitted(fields.email);
+    sessionStorage.setItem(PENDING_DRIVER_PROFILE_KEY, JSON.stringify(fields));
+    onSubmitted();
   }
 
   return (
@@ -153,32 +98,6 @@ export function DriverRegisterForm({
             onChange={(e) => set("dateOfBirth", e.target.value)}
           />
         </div>
-        <TextField
-          label="Email Address"
-          type="email"
-          required
-          autoComplete="email"
-          value={fields.email}
-          onChange={(e) => set("email", e.target.value)}
-        />
-      </FormSection>
-
-      <FormSection title="Account Security">
-        <PasswordField
-          label="Password"
-          required
-          autoComplete="new-password"
-          value={fields.password}
-          onChange={(e) => set("password", e.target.value)}
-        />
-        <PasswordRequirements value={fields.password} />
-        <PasswordField
-          label="Confirm Password"
-          required
-          autoComplete="new-password"
-          value={fields.confirmPassword}
-          onChange={(e) => set("confirmPassword", e.target.value)}
-        />
       </FormSection>
 
       <FormSection title="Driver Information">
@@ -247,7 +166,8 @@ export function DriverRegisterForm({
       </FormSection>
 
       <p className="text-[0.8rem] text-muted">
-        You&rsquo;ll upload your licence and vehicle registration documents right after you verify your email.
+        You&rsquo;ll create your login and upload your licence and vehicle registration documents
+        right after this.
       </p>
 
       <Checkbox checked={agreed} onChange={setAgreed} required>
@@ -261,26 +181,13 @@ export function DriverRegisterForm({
         </a>
       </Checkbox>
 
-      {error ? (
-        <p role="alert" className="rounded-xl border border-brand/25 bg-brand/[0.06] px-4 py-3 text-[0.85rem] text-brand">
-          {error}
-        </p>
-      ) : null}
-
       <Button
         type="submit"
         variant="primary"
         className={cn("w-full", theme === "light" && "!text-white")}
-        disabled={submitting || !agreed}
+        disabled={!agreed}
       >
-        {submitting ? (
-          <>
-            <Loader2 className="size-4 animate-spin" aria-hidden />
-            Submitting
-          </>
-        ) : (
-          "Submit for Verification"
-        )}
+        Continue
       </Button>
     </form>
   );

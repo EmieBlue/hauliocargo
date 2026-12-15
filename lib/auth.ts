@@ -4,58 +4,27 @@ import type { AuthError } from "@supabase/supabase-js";
 import { authEnabled, getClient } from "./supabase";
 
 /**
- * All of sign-in, registration, OTP and password reset, calling Supabase
- * directly from the browser — Supabase's hosted service is the real backend
- * (password hashing, session tokens, OTP generation/expiry, rate limiting),
- * not this file. This file only shapes the calls and translates errors.
- *
- * Sign-in is email-only for real, despite the "Email or Phone Number" label
- * the brief asks for. Registration collects phone as contact information, but
- * the Supabase identity is created against email — there is no configured
- * path (no SMS provider, no phone→email lookup table) to authenticate by
- * phone yet. A phone-shaped sign-in attempt gets a clear, honest message
- * rather than silently failing against a wrong endpoint.
+ * Sign-in, sign-up and forgot-password now go through Clerk (see
+ * app/sign-in, app/register/**) — this file is what's left: reading the
+ * signed-in user's role back from Neon (`getSessionProfile`, via
+ * `/api/profile/me`), and the profile-editing features (change password,
+ * avatar, driver application edits, document re-upload) that still call
+ * Supabase directly from the browser and haven't moved yet.
  */
 
 export type Role = "customer" | "driver" | "admin";
 export type DriverStatus = "pending" | "verified" | "rejected";
 
 /**
- * sessionStorage key the registration form stashes profile fields under, and
- * the verify screen reads them back from once a session actually exists.
- * Shared constant so the two sides can't drift apart on the key name.
+ * sessionStorage key `CustomerRegisterForm` stashes profile fields under,
+ * and `/register/complete` reads them back from once Clerk's `<SignUp>` has
+ * granted a session. Shared constant so the two sides can't drift apart on
+ * the key name.
  */
 export const PENDING_CUSTOMER_PROFILE_KEY = "haulio:pending-customer-profile";
 
 /** Same role as `PENDING_CUSTOMER_PROFILE_KEY`, for the driver signup path. */
 export const PENDING_DRIVER_PROFILE_KEY = "haulio:pending-driver-profile";
-
-export type CustomerFields = {
-  email: string;
-  password: string;
-  firstName: string;
-  lastName: string;
-  phone: string;
-  city: string;
-  area: string;
-};
-
-export type DriverFields = {
-  email: string;
-  password: string;
-  firstName: string;
-  lastName: string;
-  phone: string;
-  dateOfBirth?: string;
-  licenseNumber: string;
-  vehicleType: string;
-  vehicleMake: string;
-  vehicleModel: string;
-  vehicleYear: string;
-  vehicleRegistrationNo: string;
-  vehicleCapacity: string;
-  vehicleColor: string;
-};
 
 export type AuthResult<T = undefined> =
   | { ok: true; data: T }
@@ -116,127 +85,10 @@ function client() {
 }
 
 // ---------------------------------------------------------------------------
-// Registration
+// Registration (driver documents only — credentials + profiles/
+// driver_applications now go through Clerk + /api/profile/complete, see
+// app/register/**)
 // ---------------------------------------------------------------------------
-
-export async function signUpCustomer(fields: CustomerFields): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const { error } = await supabase.auth.signUp({
-    email: fields.email.trim().toLowerCase(),
-    password: fields.password,
-  });
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
-}
-
-/**
- * Creates the `profiles` row for a customer. Deliberately separate from
- * `signUpCustomer`: right after `auth.signUp()` there is no session yet (the
- * account still needs OTP verification), and `profiles`' own insert policy
- * requires `auth.uid() = id` — so this can only run once verification has
- * actually granted a session, from the verify screen, not during the initial
- * registration submit. `upsert`, not `insert`, so a retry after a transient
- * failure is safe rather than colliding on the primary key.
- */
-export async function completeCustomerProfile(
-  fields: Omit<CustomerFields, "email" | "password">,
-): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: friendlyAuthError(new Error("no user")) };
-
-  const { error: profileError } = await supabase.from("profiles").upsert({
-    id: user.id,
-    role: "customer",
-    first_name: fields.firstName.trim(),
-    last_name: fields.lastName.trim(),
-    phone: fields.phone.trim(),
-    city: fields.city.trim(),
-    area: fields.area.trim(),
-  });
-  if (profileError) return { ok: false, message: friendlyAuthError(profileError) };
-
-  return { ok: true, data: undefined };
-}
-
-/**
- * Just creates the auth account — mirrors `signUpCustomer` exactly, for the
- * exact same reason: there is no session yet (OTP verification hasn't
- * happened), and `profiles`/`driver_applications` both need one. See
- * `completeDriverProfile` below, which does the rest once a session exists.
- */
-export async function signUpDriver(fields: { email: string; password: string }): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const { error } = await supabase.auth.signUp({
-    email: fields.email.trim().toLowerCase(),
-    password: fields.password,
-  });
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
-}
-
-/**
- * Creates the `profiles` and `driver_applications` rows — called only from
- * the verify screen, after OTP verification has actually granted a session
- * (same reasoning as `completeCustomerProfile`). Reads the fields
- * `DriverRegisterForm` stashed before redirecting here. Upserts both rows
- * (not insert), so a retry after a transient failure — including the
- * profile-error stage's own retry button — can't create a duplicate
- * application; `driver_applications` needs the unique constraint on
- * `profile_id` from supabase/014_driver_applications_unique_profile.sql for
- * its upsert to have something to match on.
- */
-export async function completeDriverProfile(
-  fields: Omit<DriverFields, "email" | "password">,
-): Promise<AuthResult<{ userId: string }>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: friendlyAuthError(new Error("no user")) };
-
-  const { error: profileError } = await supabase.from("profiles").upsert({
-    id: user.id,
-    role: "driver",
-    first_name: fields.firstName.trim(),
-    last_name: fields.lastName.trim(),
-    phone: fields.phone.trim(),
-  });
-  if (profileError) return { ok: false, message: friendlyAuthError(profileError) };
-
-  const { error: applicationError } = await supabase
-    .from("driver_applications")
-    .upsert(
-      {
-        profile_id: user.id,
-        date_of_birth: fields.dateOfBirth || null,
-        license_number: fields.licenseNumber.trim(),
-        vehicle_type: fields.vehicleType.trim(),
-        vehicle_make: fields.vehicleMake.trim(),
-        vehicle_model: fields.vehicleModel.trim(),
-        vehicle_year: Number(fields.vehicleYear),
-        vehicle_registration_no: fields.vehicleRegistrationNo.trim(),
-        vehicle_capacity: fields.vehicleCapacity.trim(),
-        vehicle_color: fields.vehicleColor.trim(),
-      },
-      { onConflict: "profile_id" },
-    );
-  if (applicationError) return { ok: false, message: friendlyAuthError(applicationError) };
-
-  return { ok: true, data: { userId: user.id } };
-}
 
 /**
  * Uploads one driver document/photo to the private `driver-documents` bucket,
@@ -275,9 +127,9 @@ export type ProfileFields = {
 
 /**
  * Updates the signed-in user's own `profiles` row — the same table
- * `completeCustomerProfile`/`completeDriverProfile` write at signup, just
- * from the Profile page instead. Already covered by that table's existing
- * "update own profile" policy (migration 002), no new RLS needed.
+ * `/api/profile/complete` writes at signup, just from the Profile page
+ * instead. Already covered by that table's existing "update own profile"
+ * policy (migration 002), no new RLS needed.
  */
 export async function updateOwnProfile(fields: ProfileFields): Promise<AuthResult> {
   if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
@@ -398,93 +250,11 @@ export async function updateAvatarPath(path: string): Promise<AuthResult> {
 }
 
 // ---------------------------------------------------------------------------
-// Sign in / out
+// Password change (profile page only — sign-in/out and forgot-password now
+// go through Clerk, see app/sign-in, ProfileMenu.tsx)
 // ---------------------------------------------------------------------------
 
-export async function signIn(
-  emailOrPhone: string,
-  password: string,
-): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-
-  const value = emailOrPhone.trim();
-  const looksLikeEmail = value.includes("@");
-  if (!looksLikeEmail) {
-    return {
-      ok: false,
-      message: "Please sign in with your email address for now.",
-    };
-  }
-
-  const supabase = client();
-  const { error } = await supabase.auth.signInWithPassword({
-    email: value.toLowerCase(),
-    password,
-  });
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
-}
-
-export async function signOut(): Promise<void> {
-  const supabase = getClient();
-  if (!supabase) return;
-  await supabase.auth.signOut();
-}
-
-// ---------------------------------------------------------------------------
-// OTP + password reset
-// ---------------------------------------------------------------------------
-
-/**
- * Fires the recovery email. Supabase's dashboard must have the recovery
- * email template set to "OTP" rather than the default magic-link, or this
- * sends a link the reset screen's 6-digit input can't consume.
- */
-export async function requestPasswordReset(email: string): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase());
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
-}
-
-export type OtpPurpose = "signup" | "recovery";
-
-export async function verifyOtp(
-  email: string,
-  token: string,
-  purpose: OtpPurpose,
-): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const { error } = await supabase.auth.verifyOtp({
-    email: email.trim().toLowerCase(),
-    token,
-    type: purpose,
-  });
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
-}
-
-export async function resendOtp(email: string, purpose: OtpPurpose): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const { error } =
-    purpose === "signup"
-      ? await supabase.auth.resend({ type: "signup", email: email.trim().toLowerCase() })
-      : await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase());
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
-}
-
-/** Called once an OTP-verified recovery session exists. */
+/** Called from the profile page's own change-password form. */
 export async function updatePassword(newPassword: string): Promise<AuthResult> {
   if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
   const supabase = client();
@@ -506,35 +276,19 @@ export type SessionProfile = {
 
 /**
  * Reads the signed-in user's role (and, for drivers, their application
- * status) straight from the tables RLS already scopes to `auth.uid()`.
+ * status) back from Neon via `/api/profile/me` — that route reads Clerk's
+ * session server-side and looks up the matching `profiles` row, since
+ * Clerk's own user object doesn't carry HaulioCargo's role/application data.
+ * `null` covers both "signed out" and "signed in, no profile row yet".
  */
 export async function getSessionProfile(): Promise<SessionProfile | null> {
-  const supabase = getClient();
-  if (!supabase) return null;
+  const res = await fetch("/api/profile/me");
+  if (!res.ok) return null;
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return null;
+  const body = await res.json();
+  if (!body.ok || !body.data) return null;
 
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role")
-    .eq("id", user.id)
-    .single();
-  if (!profile) return null;
-
-  let driverStatus: DriverStatus | null = null;
-  if (profile.role === "driver") {
-    const { data: application } = await supabase
-      .from("driver_applications")
-      .select("status")
-      .eq("profile_id", user.id)
-      .single();
-    driverStatus = (application?.status as DriverStatus) ?? "pending";
-  }
-
-  return { role: profile.role as Role, driverStatus };
+  return body.data as SessionProfile;
 }
 
 /**

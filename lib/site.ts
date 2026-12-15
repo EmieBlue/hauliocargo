@@ -30,8 +30,6 @@ export const ROUTES = {
   // --- Auth: real pages ---
   signin: "/sign-in",
   register: "/register",
-  verify: "/verify",
-  forgotPassword: "/forgot-password",
   dashboardCustomer: "/dashboard/customer",
   dashboardDriver: "/dashboard/driver",
   driverJobs: "/dashboard/driver/jobs",

@@ -1,25 +1,18 @@
 "use client";
 
-import { Loader2 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { Checkbox } from "@/components/auth/Checkbox";
-import { PasswordField } from "@/components/auth/PasswordField";
-import { PasswordRequirements } from "@/components/auth/PasswordRequirements";
 import { TextField } from "@/components/auth/TextField";
 import { Button } from "@/components/ui/Button";
-import { PENDING_CUSTOMER_PROFILE_KEY, signUpCustomer } from "@/lib/auth";
+import { PENDING_CUSTOMER_PROFILE_KEY } from "@/lib/auth";
 import { cn } from "@/lib/cn";
 import { ROUTES } from "@/lib/site";
 import { useTheme } from "@/lib/useTheme";
-import { isValidEmail, passwordMeetsRequirements } from "@/lib/validation";
 
 type Fields = {
   firstName: string;
   lastName: string;
   phone: string;
-  email: string;
-  password: string;
-  confirmPassword: string;
   city: string;
   area: string;
 };
@@ -28,65 +21,32 @@ const EMPTY: Fields = {
   firstName: "",
   lastName: "",
   phone: "",
-  email: "",
-  password: "",
-  confirmPassword: "",
   city: "",
   area: "",
 };
 
-export function CustomerRegisterForm({ onSubmitted }: { onSubmitted: (email: string) => void }) {
+/**
+ * Collects everything about a customer account except the credentials
+ * themselves — email/password now belong to Clerk's `<SignUp>` on
+ * `/register/account`, which this form hands off to next. `profiles` can't
+ * be written yet (no session exists until that step grants one), so these
+ * fields are stashed in `sessionStorage` for `/register/complete` to read
+ * back once it does.
+ */
+export function CustomerRegisterForm({ onSubmitted }: { onSubmitted: () => void }) {
   const [theme] = useTheme();
   const [fields, setFields] = useState<Fields>(EMPTY);
   const [agreed, setAgreed] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   function set<K extends keyof Fields>(key: K, value: Fields[K]) {
     setFields((prev) => ({ ...prev, [key]: value }));
   }
 
-  async function handleSubmit(event: FormEvent) {
+  function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (submitting) return;
-    setError(null);
 
-    if (!isValidEmail(fields.email)) {
-      setError("Please enter a valid email address.");
-      return;
-    }
-    if (!passwordMeetsRequirements(fields.password)) {
-      setError("Password must meet all the requirements listed below.");
-      return;
-    }
-    if (fields.password !== fields.confirmPassword) {
-      setError("Passwords do not match.");
-      return;
-    }
-
-    setSubmitting(true);
-    const result = await signUpCustomer(fields);
-    setSubmitting(false);
-
-    if (!result.ok) {
-      setError(result.message);
-      return;
-    }
-
-    // The `profiles` row can't be created yet — no session exists until the
-    // verify screen confirms the OTP. Stash the rest of the form here so it
-    // can finish the job once one does.
-    sessionStorage.setItem(
-      PENDING_CUSTOMER_PROFILE_KEY,
-      JSON.stringify({
-        firstName: fields.firstName,
-        lastName: fields.lastName,
-        phone: fields.phone,
-        city: fields.city,
-        area: fields.area,
-      }),
-    );
-    onSubmitted(fields.email);
+    sessionStorage.setItem(PENDING_CUSTOMER_PROFILE_KEY, JSON.stringify(fields));
+    onSubmitted();
   }
 
   return (
@@ -115,32 +75,6 @@ export function CustomerRegisterForm({ onSubmitted }: { onSubmitted: (email: str
           autoComplete="tel"
           value={fields.phone}
           onChange={(e) => set("phone", e.target.value)}
-        />
-        <TextField
-          label="Email Address"
-          type="email"
-          required
-          autoComplete="email"
-          value={fields.email}
-          onChange={(e) => set("email", e.target.value)}
-        />
-      </FormSection>
-
-      <FormSection title="Account Security">
-        <PasswordField
-          label="Password"
-          required
-          autoComplete="new-password"
-          value={fields.password}
-          onChange={(e) => set("password", e.target.value)}
-        />
-        <PasswordRequirements value={fields.password} />
-        <PasswordField
-          label="Confirm Password"
-          required
-          autoComplete="new-password"
-          value={fields.confirmPassword}
-          onChange={(e) => set("confirmPassword", e.target.value)}
         />
       </FormSection>
 
@@ -173,26 +107,13 @@ export function CustomerRegisterForm({ onSubmitted }: { onSubmitted: (email: str
         </a>
       </Checkbox>
 
-      {error ? (
-        <p role="alert" className="rounded-xl border border-brand/25 bg-brand/[0.06] px-4 py-3 text-[0.85rem] text-brand">
-          {error}
-        </p>
-      ) : null}
-
       <Button
         type="submit"
         variant="primary"
         className={cn("w-full", theme === "light" && "!text-white")}
-        disabled={submitting || !agreed}
+        disabled={!agreed}
       >
-        {submitting ? (
-          <>
-            <Loader2 className="size-4 animate-spin" aria-hidden />
-            Creating Account
-          </>
-        ) : (
-          "Create Customer Account"
-        )}
+        Continue
       </Button>
     </form>
   );

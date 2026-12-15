@@ -1,32 +1,28 @@
 "use client";
 
+import { useClerk, useUser } from "@clerk/nextjs";
 import { AnimatePresence, motion } from "framer-motion";
 import { LogOut, Package, User, UserCircle } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { signOut } from "@/lib/auth";
 import { cn } from "@/lib/cn";
 import { ROUTES } from "@/lib/site";
-import { getClient } from "@/lib/supabase";
 
 /**
- * Replaces the old bare "Sign Out" header link. Self-contained: fetches its
- * own email (not threaded through every dashboard page's props) and owns
- * the sign-out-and-redirect logic that used to live in `DashboardShell`.
- * No dropdown primitive exists in this codebase yet, so open/outside-click/
- * Escape are hand-rolled here, the same way `MobileMenu` handles its own —
- * just a small positioned panel instead of a full-screen takeover.
+ * Replaces the old bare "Sign Out" header link. Self-contained: reads its
+ * own email from Clerk (not threaded through every dashboard page's props)
+ * and owns the sign-out-and-redirect logic that used to live in
+ * `DashboardShell`. No dropdown primitive exists in this codebase yet, so
+ * open/outside-click/Escape are hand-rolled here, the same way `MobileMenu`
+ * handles its own — just a small positioned panel instead of a full-screen
+ * takeover.
  */
 export function ProfileMenu({ dark = false }: { dark?: boolean }) {
   const [open, setOpen] = useState(false);
-  const [email, setEmail] = useState<string | null>(null);
+  const { user } = useUser();
+  const { signOut } = useClerk();
+  const email = user?.primaryEmailAddress?.emailAddress ?? null;
   const rootRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const supabase = getClient();
-    if (!supabase) return;
-    supabase.auth.getUser().then(({ data }) => setEmail(data.user?.email ?? null));
-  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -49,10 +45,9 @@ export function ProfileMenu({ dark = false }: { dark?: boolean }) {
   }, [open]);
 
   async function handleSignOut() {
-    await signOut();
-    // Hard navigation, not router.push — see Button.tsx's own comment: the
-    // site's client-side router is currently broken.
-    window.location.assign(ROUTES.signin);
+    await signOut(() => {
+      window.location.assign(ROUTES.signin);
+    });
   }
 
   return (
