@@ -17,7 +17,7 @@ import {
 import type { DriverStatus } from "@/lib/auth";
 import { cn } from "@/lib/cn";
 import { ROUTES } from "@/lib/site";
-import { getClient } from "@/lib/supabase";
+import { listDriverDocuments, signStorageUrl } from "@/lib/storage";
 
 const STATUS_COPY: Record<DriverStatus, { label: string; icon: LucideIcon }> = {
   pending: { label: "Pending", icon: Clock },
@@ -336,16 +336,11 @@ function ApplicantAvatar({ avatarPath }: { avatarPath: string | null }) {
 
   useEffect(() => {
     if (!avatarPath) return;
-    const supabase = getClient();
-    if (!supabase) return;
     let cancelled = false;
 
-    supabase.storage
-      .from("avatars")
-      .createSignedUrl(avatarPath, 3600)
-      .then(({ data }) => {
-        if (!cancelled) setUrl(data?.signedUrl ?? null);
-      });
+    signStorageUrl(avatarPath).then((signed) => {
+      if (!cancelled) setUrl(signed.ok ? signed.data.url : null);
+    });
 
     return () => {
       cancelled = true;
@@ -366,34 +361,27 @@ function DocumentsPanel({ profileId }: { profileId: string }) {
   const [urls, setUrls] = useState<Record<string, string> | null>(null);
 
   useEffect(() => {
-    const supabase = getClient();
-    if (!supabase) return;
     let cancelled = false;
 
-    supabase.storage
-      .from("driver-documents")
-      .list(profileId)
-      .then(({ data: files }) => {
-        if (cancelled || !files) return;
-        const latestByKind = new Map<string, string>();
-        for (const file of files) {
-          const match = DOCUMENT_KINDS.find((d) => file.name.startsWith(`${d.kind}-`));
-          if (match) latestByKind.set(match.kind, `${profileId}/${file.name}`);
-        }
-        Promise.all(
-          [...latestByKind.entries()].map(([kind, path]) =>
-            supabase.storage
-              .from("driver-documents")
-              .createSignedUrl(path, 3600)
-              .then(({ data }) => [kind, data?.signedUrl ?? null] as const),
-          ),
-        ).then((entries) => {
-          if (cancelled) return;
-          const next: Record<string, string> = {};
-          for (const [kind, url] of entries) if (url) next[kind] = url;
-          setUrls(next);
-        });
+    listDriverDocuments(profileId).then((result) => {
+      if (cancelled || !result.ok) return;
+      const latestByKind = new Map<string, string>();
+      for (const path of result.data) {
+        const filename = path.split("/").pop() ?? "";
+        const match = DOCUMENT_KINDS.find((d) => filename.startsWith(`${d.kind}-`));
+        if (match) latestByKind.set(match.kind, path);
+      }
+      Promise.all(
+        [...latestByKind.entries()].map(([kind, path]) =>
+          signStorageUrl(path).then((signed) => [kind, signed.ok ? signed.data.url : null] as const),
+        ),
+      ).then((entries) => {
+        if (cancelled) return;
+        const next: Record<string, string> = {};
+        for (const [kind, url] of entries) if (url) next[kind] = url;
+        setUrls(next);
       });
+    });
 
     return () => {
       cancelled = true;

@@ -27,7 +27,7 @@ import { cn } from "@/lib/cn";
 import { fetchMessages, sendMessage, subscribeToMessages, type MessageRow } from "@/lib/messages";
 import { formatPrice } from "@/lib/pricing";
 import { ROUTES } from "@/lib/site";
-import { getClient } from "@/lib/supabase";
+import { listDriverDocuments, signStorageUrl } from "@/lib/storage";
 import { useLiveLocation } from "@/lib/useLiveLocation";
 import { useRequireAuth } from "@/lib/useRequireAuth";
 
@@ -183,16 +183,12 @@ function BookingDetailPanel({ booking }: { booking: BookingRow }) {
 
   useEffect(() => {
     const path = booking.cargo_photo_url;
-    const supabase = getClient();
-    if (!path || !supabase) return;
+    if (!path) return;
 
     let cancelled = false;
-    supabase.storage
-      .from("cargo-photos")
-      .createSignedUrl(path, 3600)
-      .then(({ data }) => {
-        if (!cancelled && data?.signedUrl) setPhotoUrl(data.signedUrl);
-      });
+    signStorageUrl(path).then((signed) => {
+      if (!cancelled && signed.ok) setPhotoUrl(signed.data.url);
+    });
 
     return () => {
       cancelled = true;
@@ -213,34 +209,18 @@ function BookingDetailPanel({ booking }: { booking: BookingRow }) {
     };
   }, [booking.id, booking.driver_id]);
 
-  // The driver's avatar photo — Storage-dependent signed URL, same
-  // pre-existing gap as the cargo photo above (not fixed this round; see
-  // the Phase 3 plan's "cargo-photo/avatar/document signed URLs" row).
+  // The driver's avatar photo — `driver`'s `avatar_path` comes along with
+  // the contact fetch above, so this just signs it once that lands.
   useEffect(() => {
-    const driverId = booking.driver_id;
-    const supabase = getClient();
-    if (!driverId || !supabase) return;
-
+    if (!driver?.avatar_path) return;
     let cancelled = false;
-    supabase
-      .from("profiles")
-      .select("avatar_path")
-      .eq("id", driverId)
-      .single()
-      .then(({ data }) => {
-        if (cancelled || !data?.avatar_path) return;
-        supabase.storage
-          .from("avatars")
-          .createSignedUrl(data.avatar_path, 3600)
-          .then(({ data: signed }) => {
-            if (!cancelled && signed?.signedUrl) setDriverAvatarUrl(signed.signedUrl);
-          });
-      });
-
+    signStorageUrl(driver.avatar_path).then((signed) => {
+      if (!cancelled && signed.ok) setDriverAvatarUrl(signed.data.url);
+    });
     return () => {
       cancelled = true;
     };
-  }, [booking.driver_id]);
+  }, [driver?.avatar_path]);
 
   // The driver's truck details (color, registration, make/model) — a
   // narrow, security-definer-gated peek (migration 021), never a direct
@@ -257,35 +237,26 @@ function BookingDetailPanel({ booking }: { booking: BookingRow }) {
     };
   }, [booking.id, booking.driver_id]);
 
-  // The driver's uploaded vehicle photo — same bucket/listing approach the
+  // The driver's uploaded vehicle photo — same list-then-sign approach the
   // driver's own dashboard uses to find its own photo, just scoped to the
-  // matched driver's folder. Migration 022's storage policy only lets this
-  // listing/signing succeed for files matching "vehicle-photo-*"; the
-  // driver's licence and other documents in that same folder stay invisible.
+  // matched driver's folder. `listDriverDocuments` only ever returns
+  // "vehicle-photo-*" paths for a matched customer (replacing migration
+  // 022's storage policy); the driver's licence and other documents in that
+  // same folder stay invisible.
   useEffect(() => {
     const driverId = booking.driver_id;
-    const supabase = getClient();
-    if (!driverId || !supabase) return;
+    if (!driverId) return;
 
     let cancelled = false;
-    supabase.storage
-      .from("driver-documents")
-      .list(driverId)
-      .then(({ data: files }) => {
-        if (cancelled) return;
-        let photoPath: string | null = null;
-        for (const file of files ?? []) {
-          if (file.name.startsWith("vehicle-photo-")) photoPath = `${driverId}/${file.name}`;
-        }
-        if (photoPath) {
-          supabase.storage
-            .from("driver-documents")
-            .createSignedUrl(photoPath, 3600)
-            .then(({ data: signed }) => {
-              if (!cancelled && signed?.signedUrl) setTruckPhotoUrl(signed.signedUrl);
-            });
-        }
-      });
+    listDriverDocuments(driverId).then((result) => {
+      if (cancelled || !result.ok) return;
+      const photoPath = result.data.find((p) => p.includes("/vehicle-photo-")) ?? null;
+      if (photoPath) {
+        signStorageUrl(photoPath).then((signed) => {
+          if (!cancelled && signed.ok) setTruckPhotoUrl(signed.data.url);
+        });
+      }
+    });
 
     return () => {
       cancelled = true;

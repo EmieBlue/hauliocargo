@@ -1,5 +1,6 @@
 "use client";
 
+import { useReverification, useUser } from "@clerk/nextjs";
 import { CheckCircle2, Clock, Loader2, User, XCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { DashboardLoading, DashboardShell } from "@/components/auth/DashboardShell";
@@ -9,40 +10,22 @@ import { TextField } from "@/components/auth/TextField";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import {
+  fetchProfileDetail,
   redirectPathFor,
   updateAvatarPath,
   updateDriverApplication,
   updateOwnProfile,
-  updatePassword,
   uploadAvatar,
+  type DriverApplicationDetail,
   type DriverStatus,
+  type ProfileDetail,
 } from "@/lib/auth";
-import { getClient } from "@/lib/supabase";
+import { signStorageUrl } from "@/lib/storage";
 import { useRequireAuth } from "@/lib/useRequireAuth";
 import { passwordMeetsRequirements } from "@/lib/validation";
 
-type ProfileRow = {
-  first_name: string;
-  last_name: string;
-  phone: string;
-  city: string | null;
-  area: string | null;
-  avatar_path: string | null;
-};
-
-type ApplicationRow = {
-  date_of_birth: string | null;
-  license_number: string;
-  vehicle_type: string;
-  vehicle_make: string;
-  vehicle_model: string;
-  vehicle_year: number;
-  vehicle_registration_no: string;
-  vehicle_capacity: string;
-  vehicle_color: string | null;
-  status: DriverStatus;
-  rejection_reasons: string[] | null;
-};
+type ProfileRow = ProfileDetail;
+type ApplicationRow = DriverApplicationDetail;
 
 const STATUS_LABEL: Record<DriverStatus, { label: string; icon: typeof Clock }> = {
   pending: { label: "Pending Verification", icon: Clock },
@@ -53,67 +36,38 @@ const STATUS_LABEL: Record<DriverStatus, { label: string; icon: typeof Clock }> 
 /** The same shared page every signed-in account reaches from the account menu (and, for a driver, the sidebar too). */
 export default function ProfilePage() {
   const { loading, profile } = useRequireAuth();
+  const { user } = useUser();
+  const userId = user?.id ?? null;
+  const email = user?.primaryEmailAddress?.emailAddress ?? null;
   const [row, setRow] = useState<ProfileRow | null>(null);
   const [application, setApplication] = useState<ApplicationRow | null>(null);
-  const [email, setEmail] = useState<string | null>(null);
-  const [userId, setUserId] = useState<string | null>(null);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
 
   useEffect(() => {
-    const supabase = getClient();
-    if (!supabase) return;
+    if (!userId) return;
     let cancelled = false;
 
-    supabase.auth.getUser().then(({ data }) => {
-      const uid = data.user?.id;
-      if (!uid || cancelled) return;
-      setEmail(data.user?.email ?? null);
-      setUserId(uid);
+    fetchProfileDetail().then((result) => {
+      if (cancelled || !result.ok) return;
+      setRow(result.data.profile);
+      setApplication(result.data.application);
 
-      supabase
-        .from("profiles")
-        .select("first_name, last_name, phone, city, area, avatar_path")
-        .eq("id", uid)
-        .single()
-        .then(({ data: profileRow }) => {
-          if (cancelled) return;
-          const typed = (profileRow as ProfileRow | null) ?? null;
-          setRow(typed);
-          if (typed?.avatar_path) {
-            supabase.storage
-              .from("avatars")
-              .createSignedUrl(typed.avatar_path, 3600)
-              .then(({ data: signed }) => {
-                if (!cancelled && signed?.signedUrl) setAvatarUrl(signed.signedUrl);
-              });
-          }
+      if (result.data.profile.avatar_path) {
+        signStorageUrl(result.data.profile.avatar_path).then((signed) => {
+          if (!cancelled && signed.ok) setAvatarUrl(signed.data.url);
         });
-
-      if (profile?.role === "driver") {
-        supabase
-          .from("driver_applications")
-          .select(
-            "date_of_birth, license_number, vehicle_type, vehicle_make, vehicle_model, vehicle_year, vehicle_registration_no, vehicle_capacity, vehicle_color, status, rejection_reasons",
-          )
-          .eq("profile_id", uid)
-          .single()
-          .then(({ data: appRow }) => {
-            if (!cancelled) setApplication((appRow as ApplicationRow | null) ?? null);
-          });
       }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [profile?.role]);
+  }, [userId]);
 
   async function handleAvatarSelected(file: File | null) {
     if (!file || !userId) return;
-    const supabase = getClient();
-    if (!supabase) return;
 
     setAvatarUploading(true);
     setAvatarError(null);
@@ -129,9 +83,9 @@ export default function ProfilePage() {
       setAvatarError(pathResult.message);
       return;
     }
-    const { data: signed } = await supabase.storage.from("avatars").createSignedUrl(uploadResult.data, 3600);
+    const signed = await signStorageUrl(uploadResult.data);
     setAvatarUploading(false);
-    if (signed?.signedUrl) setAvatarUrl(signed.signedUrl);
+    if (signed.ok) setAvatarUrl(signed.data.url);
   }
 
   if (loading || !profile) return <DashboardLoading />;
@@ -390,14 +344,27 @@ function VehicleInfoCard({ initial }: { initial: ApplicationRow }) {
 }
 
 function PasswordCard() {
+  const { user } = useUser();
+  const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Clerk's own step-up re-auth guard for sensitive actions — a no-op if
+  // this Clerk instance doesn't require it, otherwise shows Clerk's own
+  // hosted re-auth modal before retrying the call below.
+  const changePassword = useReverification((params: { currentPassword: string; newPassword: string }) =>
+    user!.updatePassword(params),
+  );
+
   async function handleSave() {
     setError(null);
+    if (!currentPassword) {
+      setError("Please enter your current password.");
+      return;
+    }
     if (!passwordMeetsRequirements(newPassword)) {
       setError("Password must meet all the requirements listed below.");
       return;
@@ -406,15 +373,22 @@ function PasswordCard() {
       setError("Passwords do not match.");
       return;
     }
+    if (!user) {
+      setError("Please sign in again.");
+      return;
+    }
 
     setSaving(true);
     setSaved(false);
-    const result = await updatePassword(newPassword);
-    setSaving(false);
-    if (!result.ok) {
-      setError(result.message);
+    try {
+      await changePassword({ currentPassword, newPassword });
+    } catch (err) {
+      setSaving(false);
+      setError(err instanceof Error ? err.message : "That didn't go through. Please try again.");
       return;
     }
+    setSaving(false);
+    setCurrentPassword("");
     setNewPassword("");
     setConfirmPassword("");
     setSaved(true);
@@ -423,6 +397,12 @@ function PasswordCard() {
   return (
     <Card title="Change Password">
       <div className="flex flex-col gap-4">
+        <PasswordField
+          label="Current Password"
+          autoComplete="current-password"
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+        />
         <PasswordField label="New Password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
         <PasswordRequirements value={newPassword} />
         <PasswordField

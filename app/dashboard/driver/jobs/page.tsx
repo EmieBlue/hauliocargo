@@ -33,7 +33,7 @@ import { fetchMessages, sendMessage, subscribeToMessages, type MessageRow } from
 import { EASE } from "@/lib/motion";
 import { formatPrice, straightLineKm } from "@/lib/pricing";
 import { ROUTES } from "@/lib/site";
-import { getClient } from "@/lib/supabase";
+import { signStorageUrl } from "@/lib/storage";
 import { useLiveLocation } from "@/lib/useLiveLocation";
 import { useRequireRole } from "@/lib/useRequireRole";
 
@@ -404,16 +404,15 @@ function JobDetailPanel({
     };
   }, [job.driver_id, job.id]);
 
+  // Stays a quiet no-op for a driver viewing a customer's cargo photo —
+  // `signStorageUrl` correctly 403s a non-owner on `cargo-photos` (no
+  // policy ever granted this), the same pre-existing gap as before.
   useEffect(() => {
-    const supabase = getClient();
-    if (!supabase || !job.cargo_photo_url) return;
+    if (!job.cargo_photo_url) return;
     let cancelled = false;
-    supabase.storage
-      .from("cargo-photos")
-      .createSignedUrl(job.cargo_photo_url, 3600)
-      .then(({ data }) => {
-        if (!cancelled && data?.signedUrl) setPhotoUrl(data.signedUrl);
-      });
+    signStorageUrl(job.cargo_photo_url).then((signed) => {
+      if (!cancelled && signed.ok) setPhotoUrl(signed.data.url);
+    });
     return () => {
       cancelled = true;
     };

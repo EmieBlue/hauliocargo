@@ -1,13 +1,20 @@
 "use client";
 
+import { useUser } from "@clerk/nextjs";
 import { CheckCircle2, Circle, Clock, Loader2, Palette, Truck, Upload, Weight, XCircle } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { DashboardLoading, DashboardShell } from "@/components/auth/DashboardShell";
 import { DriverSideMenu } from "@/components/dashboard/DriverSideMenu";
 import { Badge } from "@/components/ui/Badge";
-import { uploadDriverDocument, type DriverStatus } from "@/lib/auth";
-import { getClient } from "@/lib/supabase";
+import {
+  fetchProfileDetail,
+  uploadDriverDocument,
+  type DriverApplicationDetail,
+  type DriverStatus,
+  type ProfileDetail,
+} from "@/lib/auth";
+import { listDriverDocuments, signStorageUrl } from "@/lib/storage";
 import { useRequireRole } from "@/lib/useRequireRole";
 
 const STATUS_COPY: Record<DriverStatus, { label: string; body: string; icon: typeof Clock }> = {
@@ -28,24 +35,8 @@ const STATUS_COPY: Record<DriverStatus, { label: string; body: string; icon: typ
   },
 };
 
-type ApplicationRow = {
-  date_of_birth: string | null;
-  license_number: string;
-  vehicle_type: string;
-  vehicle_make: string;
-  vehicle_model: string;
-  vehicle_year: number;
-  vehicle_registration_no: string;
-  vehicle_capacity: string;
-  vehicle_color: string | null;
-  status: DriverStatus;
-};
-
-type ProfileRow = {
-  first_name: string;
-  last_name: string;
-  phone: string;
-};
+type ApplicationRow = DriverApplicationDetail;
+type ProfileRow = ProfileDetail;
 
 const DOCUMENT_KINDS = [
   { kind: "license", label: "Driver's Licence", required: true },
@@ -56,64 +47,47 @@ const DOCUMENT_KINDS = [
 
 export default function DriverDashboardPage() {
   const { loading, profile } = useRequireRole("driver");
+  const { user } = useUser();
+  const userId = user?.id ?? null;
   const [application, setApplication] = useState<ApplicationRow | null>(null);
   const [driverProfile, setDriverProfile] = useState<ProfileRow | null>(null);
   const [documentKinds, setDocumentKinds] = useState<Set<string> | null>(null);
   const [vehiclePhotoUrl, setVehiclePhotoUrl] = useState<string | null>(null);
-  const [userId, setUserId] = useState<string | null>(null);
   const [photoUploading, setPhotoUploading] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
 
   useEffect(() => {
-    const supabase = getClient();
-    if (!supabase) return;
+    if (!userId) return;
 
-    supabase.auth.getUser().then(({ data }) => {
-      const userId = data.user?.id;
-      if (!userId) return;
-      setUserId(userId);
-
-      supabase
-        .from("profiles")
-        .select("first_name, last_name, phone")
-        .eq("id", userId)
-        .single()
-        .then(({ data: row }) => setDriverProfile((row as ProfileRow | null) ?? null));
-
-      supabase
-        .from("driver_applications")
-        .select("date_of_birth, license_number, vehicle_type, vehicle_make, vehicle_model, vehicle_year, vehicle_registration_no, vehicle_capacity, vehicle_color, status")
-        .eq("profile_id", userId)
-        .single()
-        .then(({ data: row }) => setApplication((row as ApplicationRow | null) ?? null));
-
-      // Each uploaded file is named `${kind}-${timestamp}-${original name}`
-      // (see uploadDriverDocument in lib/auth.ts) — matching that prefix is
-      // how this page knows which of the four kinds actually made it,
-      // since an upload can fail without blocking the application itself.
-      supabase.storage
-        .from("driver-documents")
-        .list(userId)
-        .then(({ data: files }) => {
-          const present = new Set<string>();
-          let photoPath: string | null = null;
-          for (const file of files ?? []) {
-            const match = DOCUMENT_KINDS.find((d) => file.name.startsWith(`${d.kind}-`));
-            if (match) present.add(match.kind);
-            if (file.name.startsWith("vehicle-photo-")) photoPath = `${userId}/${file.name}`;
-          }
-          setDocumentKinds(present);
-          if (photoPath) {
-            supabase.storage
-              .from("driver-documents")
-              .createSignedUrl(photoPath, 3600)
-              .then(({ data: signed }) => {
-                if (signed?.signedUrl) setVehiclePhotoUrl(signed.signedUrl);
-              });
-          }
-        });
+    fetchProfileDetail().then((result) => {
+      if (!result.ok) return;
+      setDriverProfile(result.data.profile);
+      setApplication(result.data.application);
     });
-  }, []);
+
+    // Each uploaded file is named `<bucket>/<userId>/<kind>-<timestamp>-
+    // <original name>` (see uploadDriverDocument in lib/auth.ts) — matching
+    // that prefix is how this page knows which of the four kinds actually
+    // made it, since an upload can fail without blocking the application.
+    listDriverDocuments(userId).then((result) => {
+      if (!result.ok) return;
+
+      const present = new Set<string>();
+      let photoPath: string | null = null;
+      for (const path of result.data) {
+        const filename = path.split("/").pop() ?? "";
+        const match = DOCUMENT_KINDS.find((d) => filename.startsWith(`${d.kind}-`));
+        if (match) present.add(match.kind);
+        if (filename.startsWith("vehicle-photo-")) photoPath = path;
+      }
+      setDocumentKinds(present);
+      if (photoPath) {
+        signStorageUrl(photoPath).then((signed) => {
+          if (signed.ok) setVehiclePhotoUrl(signed.data.url);
+        });
+      }
+    });
+  }, [userId]);
 
   if (loading || !profile) return <DashboardLoading />;
 
@@ -123,8 +97,6 @@ export default function DriverDashboardPage() {
 
   async function handlePhotoSelected(file: File | null) {
     if (!file || !userId) return;
-    const supabase = getClient();
-    if (!supabase) return;
 
     setPhotoUploading(true);
     setPhotoError(null);
@@ -138,9 +110,9 @@ export default function DriverDashboardPage() {
     // Old vehicle-photo uploads are left in place, not deleted — harmless
     // clutter in storage, never shown again once this newer one exists,
     // since the dashboard always displays the most recently uploaded one.
-    const { data: signed } = await supabase.storage.from("driver-documents").createSignedUrl(result.data, 3600);
+    const signed = await signStorageUrl(result.data);
     setPhotoUploading(false);
-    if (signed?.signedUrl) setVehiclePhotoUrl(signed.signedUrl);
+    if (signed.ok) setVehiclePhotoUrl(signed.data.url);
     setDocumentKinds((prev) => new Set(prev).add("vehicle-photo"));
   }
 

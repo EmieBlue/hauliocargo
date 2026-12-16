@@ -14,7 +14,7 @@ import { ACTIVE_TRANSIT_STATUSES, type BookingStatus } from "@/lib/bookings";
 import { formatPrice } from "@/lib/pricing";
 import { cn } from "@/lib/cn";
 import { ROUTES } from "@/lib/site";
-import { getClient } from "@/lib/supabase";
+import { listDriverDocuments, signStorageUrl } from "@/lib/storage";
 import { useLiveLocation } from "@/lib/useLiveLocation";
 
 const ACCRA_CENTER: [number, number] = [-0.2, 5.6];
@@ -359,44 +359,33 @@ function DriverMedia({ driverId, avatarPath }: { driverId: string; avatarPath: s
   const [truckUrl, setTruckUrl] = useState<string | null | undefined>(undefined);
 
   useEffect(() => {
-    const supabase = getClient();
-    if (!supabase) return;
     let cancelled = false;
 
     if (avatarPath) {
-      supabase.storage
-        .from("avatars")
-        .createSignedUrl(avatarPath, 3600)
-        .then(({ data }) => {
-          if (!cancelled) setAvatarUrl(data?.signedUrl ?? null);
-        });
+      signStorageUrl(avatarPath).then((signed) => {
+        if (!cancelled) setAvatarUrl(signed.ok ? signed.data.url : null);
+      });
     }
 
-    supabase.storage
-      .from("driver-documents")
-      .list(driverId)
-      .then(({ data: files }) => {
-        if (cancelled) return;
-        // `upsert: false` on upload (lib/auth.ts) means re-uploading the same
-        // document kind adds another file rather than replacing one — take
-        // the last match in list order (same "latest wins" convention
-        // ApplicationsSection's own DocumentsPanel already uses), not the
-        // first, or a driver's older test upload can outrank their real photo.
-        let latestName: string | null = null;
-        for (const f of files ?? []) {
-          if (f.name.startsWith("vehicle-photo-")) latestName = f.name;
-        }
-        if (!latestName) {
-          setTruckUrl(null);
-          return;
-        }
-        supabase.storage
-          .from("driver-documents")
-          .createSignedUrl(`${driverId}/${latestName}`, 3600)
-          .then(({ data }) => {
-            if (!cancelled) setTruckUrl(data?.signedUrl ?? null);
-          });
+    listDriverDocuments(driverId).then((result) => {
+      if (cancelled || !result.ok) return;
+      // Re-uploading the same document kind adds another blob rather than
+      // replacing one — take the last match in list order (same "latest
+      // wins" convention ApplicationsSection's own DocumentsPanel already
+      // uses), not the first, or a driver's older test upload can outrank
+      // their real photo.
+      let latestPath: string | null = null;
+      for (const path of result.data) {
+        if (path.includes("/vehicle-photo-")) latestPath = path;
+      }
+      if (!latestPath) {
+        setTruckUrl(null);
+        return;
+      }
+      signStorageUrl(latestPath).then((signed) => {
+        if (!cancelled) setTruckUrl(signed.ok ? signed.data.url : null);
       });
+    });
 
     return () => {
       cancelled = true;

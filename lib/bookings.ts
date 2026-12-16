@@ -62,31 +62,21 @@ export async function confirmCustomerDeparture(bookingId: string): Promise<AuthR
 }
 
 /**
- * Uploads a cargo photo to the private `cargo-photos` bucket, under a path
- * prefixed with the signed-in customer's own id — same policy shape as
- * `uploadDriverDocument` in `lib/auth.ts`. Returns the storage path to save
- * against the booking, not a public URL (the bucket isn't public).
+ * Uploads a cargo photo to the private `cargo-photos` bucket (Vercel Blob),
+ * under a path prefixed with the signed-in customer's own id — same policy
+ * shape as `uploadDriverDocument` in `lib/auth.ts`. Returns the storage path
+ * to save against the booking, not a public URL (the bucket isn't public).
  */
 export async function uploadCargoPhoto(file: File): Promise<AuthResult<string>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: "Please sign in again." };
-
-  const path = `${user.id}/${Date.now()}-${file.name}`;
-  const { error } = await supabase.storage.from("cargo-photos").upload(path, file, {
-    upsert: false,
-  });
-  if (error) {
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch("/api/cargo-photos", { method: "POST", body: form });
+    return (await res.json()) as AuthResult<string>;
+  } catch (error) {
     console.error("cargo photo upload failed", error);
     return { ok: false, message: "That photo didn't upload. You can still submit without it." };
   }
-
-  return { ok: true, data: path };
 }
 
 export type CargoAnalysis = { category: string | null; size: string | null };
@@ -341,7 +331,7 @@ export async function fetchDriverRatingSummary(): Promise<AuthResult<RatingSumma
   return apiFetch<RatingSummary>("/api/driver/rating-summary");
 }
 
-export type BookingContact = { first_name: string; last_name: string; phone: string };
+export type BookingContact = { first_name: string; last_name: string; phone: string; avatar_path: string | null };
 
 /**
  * Whichever party is asking (customer or driver), the *other* party's

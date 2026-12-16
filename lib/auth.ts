@@ -1,15 +1,17 @@
 "use client";
 
-import type { AuthError } from "@supabase/supabase-js";
-import { authEnabled, getClient } from "./supabase";
+import { apiFetch } from "./apiFetch";
 
 /**
  * Sign-in, sign-up and forgot-password now go through Clerk (see
  * app/sign-in, app/register/**) — this file is what's left: reading the
  * signed-in user's role back from Neon (`getSessionProfile`, via
- * `/api/profile/me`), and the profile-editing features (change password,
- * avatar, driver application edits, document re-upload) that still call
- * Supabase directly from the browser and haven't moved yet.
+ * `/api/profile/me`), and the profile-editing features (avatar, driver
+ * application edits, document re-upload) backed by the new Neon/Vercel Blob
+ * routes. Password change moved out of this file entirely — see
+ * `PasswordCard` in app/dashboard/profile/page.tsx, which needs Clerk's
+ * `useUser()`/`useReverification()` hooks and so can't live in a plain
+ * exported function here.
  */
 
 export type Role = "customer" | "driver" | "admin";
@@ -30,60 +32,6 @@ export type AuthResult<T = undefined> =
   | { ok: true; data: T }
   | { ok: false; message: string };
 
-const NOT_CONFIGURED = "Sign-in is not available yet. Please check back shortly.";
-
-/**
- * Supabase's own error strings, translated to the exact friendly copy the
- * brief specifies. Deliberately over-matches ("includes") rather than exact
- * string comparison — Supabase's wording has shifted slightly across
- * supabase-js versions before, and a near-miss should still land the right
- * message rather than fall through to the generic one.
- */
-function friendlyAuthError(error: AuthError | Error | unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  const msg = raw.toLowerCase();
-
-  if (msg.includes("invalid login credentials")) {
-    return "The email/phone number or password is incorrect.";
-  }
-  if (msg.includes("already registered") || msg.includes("already exists")) {
-    return "An account with this email or phone number already exists.";
-  }
-  if (msg.includes("expired")) {
-    return "This verification code has expired. Please request a new one.";
-  }
-  if (
-    msg.includes("token") &&
-    (msg.includes("invalid") || msg.includes("otp"))
-  ) {
-    return "That verification code is incorrect. Please try again.";
-  }
-  if (msg.includes("rate limit") || msg.includes("too many")) {
-    return "Too many attempts. Please wait a moment before trying again.";
-  }
-  if (
-    msg.includes("failed to fetch") ||
-    msg.includes("network") ||
-    msg.includes("load failed")
-  ) {
-    return "We couldn't connect right now. Please check your connection and try again.";
-  }
-  if (msg.includes("password") && msg.includes("least")) {
-    return "Password must meet all the requirements listed below.";
-  }
-
-  // Never surface a raw Supabase/Postgres message — log it for diagnosis,
-  // show something a visitor can actually act on.
-  console.error("auth error", raw);
-  return "Something went wrong on our end. Please try again.";
-}
-
-function client() {
-  const c = getClient();
-  if (!c) throw new Error(NOT_CONFIGURED);
-  return c;
-}
-
 // ---------------------------------------------------------------------------
 // Registration (driver documents only — credentials + profiles/
 // driver_applications now go through Clerk + /api/profile/complete, see
@@ -91,25 +39,20 @@ function client() {
 // ---------------------------------------------------------------------------
 
 /**
- * Uploads one driver document/photo to the private `driver-documents` bucket,
- * under a path prefixed with the signed-in user's own id — the storage
- * policy only allows a user to write inside their own prefix.
+ * Uploads one driver document/photo to the private `driver-documents` bucket
+ * (Vercel Blob), under a path prefixed with the signed-in user's own id —
+ * `/api/driver/documents` only ever writes inside the caller's own prefix.
  */
 export async function uploadDriverDocument(
   userId: string,
   kind: string,
   file: File,
 ): Promise<AuthResult<string>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const path = `${userId}/${kind}-${Date.now()}-${file.name}`;
-  const { error } = await supabase.storage.from("driver-documents").upload(path, file, {
-    upsert: false,
-  });
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: path };
+  const form = new FormData();
+  form.append("file", file);
+  form.append("kind", kind);
+  const res = await fetch("/api/driver/documents", { method: "POST", body: form });
+  return (await res.json()) as AuthResult<string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -128,30 +71,14 @@ export type ProfileFields = {
 /**
  * Updates the signed-in user's own `profiles` row — the same table
  * `/api/profile/complete` writes at signup, just from the Profile page
- * instead. Already covered by that table's existing "update own profile"
- * policy (migration 002), no new RLS needed.
+ * instead. `/api/profile/update` derives the user id from the Clerk session
+ * server-side, never from the client.
  */
 export async function updateOwnProfile(fields: ProfileFields): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: friendlyAuthError(new Error("no user")) };
-
-  const update: Record<string, string> = {
-    first_name: fields.firstName.trim(),
-    last_name: fields.lastName.trim(),
-    phone: fields.phone.trim(),
-  };
-  if (fields.city !== undefined) update.city = fields.city.trim();
-  if (fields.area !== undefined) update.area = fields.area.trim();
-
-  const { error } = await supabase.from("profiles").update(update).eq("id", user.id);
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
+  return apiFetch("/api/profile/update", {
+    method: "POST",
+    body: JSON.stringify(fields),
+  });
 }
 
 export type DriverApplicationFields = {
@@ -168,101 +95,72 @@ export type DriverApplicationFields = {
 
 /**
  * Updates the signed-in driver's own vehicle/licence details — never
- * `status`, which supabase/019_driver_applications_self_edit.sql's own
- * trigger silently protects regardless of what this sends, the same
- * self-approval protection `driver_applications` has had since it was
- * first created.
+ * `status`, which `/api/driver/application` never even accepts as a field,
+ * the same self-approval protection `driver_applications` has had since it
+ * was first created (supabase/019_driver_applications_self_edit.sql).
  */
 export async function updateDriverApplication(fields: DriverApplicationFields): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: friendlyAuthError(new Error("no user")) };
-
-  // `.select("id")` here isn't for display — it's how a silent "0 rows
-  // matched" update gets caught. Postgres RLS filters non-matching rows out
-  // before the UPDATE ever sees them, so a USING-clause mismatch returns
-  // success with no error and nothing written; checking the returned rows
-  // is the only way to tell that apart from a real save.
-  const { data, error } = await supabase
-    .from("driver_applications")
-    .update({
-      date_of_birth: fields.dateOfBirth || null,
-      license_number: fields.licenseNumber.trim(),
-      vehicle_type: fields.vehicleType.trim(),
-      vehicle_make: fields.vehicleMake.trim(),
-      vehicle_model: fields.vehicleModel.trim(),
-      vehicle_year: Number(fields.vehicleYear),
-      vehicle_registration_no: fields.vehicleRegistrationNo.trim(),
-      vehicle_capacity: fields.vehicleCapacity.trim(),
-      vehicle_color: fields.vehicleColor.trim(),
-    })
-    .eq("profile_id", user.id)
-    .select("id");
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-  if (!data || data.length === 0) {
-    return {
-      ok: false,
-      message: "We couldn't save that — your driver application couldn't be found. Please contact support.",
-    };
-  }
-
-  return { ok: true, data: undefined };
+  return apiFetch("/api/driver/application", {
+    method: "POST",
+    body: JSON.stringify(fields),
+  });
 }
 
 /**
- * Uploads a profile photo to the private `avatars` bucket, under a path
- * prefixed with the signed-in user's own id (migration 021's storage
- * policy only allows writing inside your own prefix) — same shape as
+ * Uploads a profile photo to the private `avatars` bucket (Vercel Blob),
+ * under a path prefixed with the signed-in user's own id — `/api/avatar`
+ * only ever writes inside the caller's own prefix. Same shape as
  * `uploadDriverDocument`, just a separate bucket since this one also
  * grants a narrow read exception to a matched customer.
  */
 export async function uploadAvatar(userId: string, file: File): Promise<AuthResult<string>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const path = `${userId}/avatar-${Date.now()}-${file.name}`;
-  const { error } = await supabase.storage.from("avatars").upload(path, file, {
-    upsert: false,
-  });
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: path };
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch("/api/avatar", { method: "POST", body: form });
+  return (await res.json()) as AuthResult<string>;
 }
 
 /** Points the signed-in user's own `profiles.avatar_path` at a newly uploaded photo. */
 export async function updateAvatarPath(path: string): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, message: friendlyAuthError(new Error("no user")) };
-
-  const { error } = await supabase.from("profiles").update({ avatar_path: path }).eq("id", user.id);
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
+  return apiFetch("/api/profile/avatar", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
 }
 
-// ---------------------------------------------------------------------------
-// Password change (profile page only — sign-in/out and forgot-password now
-// go through Clerk, see app/sign-in, ProfileMenu.tsx)
-// ---------------------------------------------------------------------------
+/**
+ * The signed-in user's own profile + (for a driver) driver_applications
+ * row — one shared query backing both the driver dashboard's home page and
+ * the Profile page, which each used to run their own near-identical direct
+ * Supabase query for this.
+ */
+export type ProfileDetail = {
+  first_name: string;
+  last_name: string;
+  phone: string;
+  city: string | null;
+  area: string | null;
+  avatar_path: string | null;
+};
 
-/** Called from the profile page's own change-password form. */
-export async function updatePassword(newPassword: string): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = client();
+export type DriverApplicationDetail = {
+  date_of_birth: string | null;
+  license_number: string;
+  vehicle_type: string;
+  vehicle_make: string;
+  vehicle_model: string;
+  vehicle_year: number;
+  vehicle_registration_no: string;
+  vehicle_capacity: string;
+  vehicle_color: string | null;
+  status: DriverStatus;
+  rejection_reasons: string[] | null;
+};
 
-  const { error } = await supabase.auth.updateUser({ password: newPassword });
-  if (error) return { ok: false, message: friendlyAuthError(error) };
-
-  return { ok: true, data: undefined };
+export async function fetchProfileDetail(): Promise<
+  AuthResult<{ profile: ProfileDetail; application: DriverApplicationDetail | null }>
+> {
+  return apiFetch("/api/profile/detail");
 }
 
 // ---------------------------------------------------------------------------

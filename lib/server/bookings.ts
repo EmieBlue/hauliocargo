@@ -127,14 +127,17 @@ export async function fetchBookingParties(bookingId: string): Promise<{ customer
   return rows[0] as { customer_id: string; driver_id: string | null; status: BookingStatus };
 }
 
-export type BookingContact = { first_name: string; last_name: string; phone: string };
+export type BookingContact = { first_name: string; last_name: string; phone: string; avatar_path: string | null };
 
 /**
  * Unifies two one-off Supabase lookups that used to live directly on each
  * page (the driver's need for the customer's contact info, the customer's
  * need for the driver's) into one: whichever party is asking, return the
  * *other* party's name/phone. Replaces migration 015's cross-table
- * "assigned party reads matched profile" policies.
+ * "assigned party reads matched profile" policies. `avatar_path` rides
+ * along too — this is also what the customer bookings page now uses to
+ * find the matched driver's avatar path, since that used to be its own
+ * direct `profiles` read.
  */
 export async function fetchBookingContact(profile: Profile, bookingId: string): Promise<BookingContact | null> {
   const { customer_id, driver_id } = await fetchBookingParties(bookingId);
@@ -145,7 +148,7 @@ export async function fetchBookingContact(profile: Profile, bookingId: string): 
   else throw new ApiError(403, "Not authorized for this booking.");
 
   if (!otherId) return null;
-  const rows = await sql`select first_name, last_name, phone from public.profiles where id = ${otherId}`;
+  const rows = await sql`select first_name, last_name, phone, avatar_path from public.profiles where id = ${otherId}`;
   return (rows[0] as BookingContact) ?? null;
 }
 
