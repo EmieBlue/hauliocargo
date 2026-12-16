@@ -12,13 +12,13 @@ import type { Role } from "./auth";
  */
 
 export type DriverStatus = "pending" | "verified" | "rejected";
-export type SessionProfile = { role: Role; driverStatus: DriverStatus | null };
+export type SessionProfile = { role: Role; driverStatus: DriverStatus | null; firstName: string; lastName: string };
 
 export async function getOwnProfile(): Promise<SessionProfile | null> {
   const { userId } = await auth();
   if (!userId) return null;
 
-  const rows = await sql`select role from public.profiles where id = ${userId}`;
+  const rows = await sql`select role, first_name, last_name from public.profiles where id = ${userId}`;
   if (rows.length === 0) return null;
 
   const role = rows[0].role as Role;
@@ -27,7 +27,7 @@ export async function getOwnProfile(): Promise<SessionProfile | null> {
     const app = await sql`select status from public.driver_applications where profile_id = ${userId}`;
     driverStatus = (app[0]?.status as DriverStatus) ?? "pending";
   }
-  return { role, driverStatus };
+  return { role, driverStatus, firstName: rows[0].first_name as string, lastName: rows[0].last_name as string };
 }
 
 export function redirectPathFor(role: Role): string {

@@ -59,3 +59,14 @@ export async function requireVerifiedDriver(): Promise<Profile> {
   await assertVerifiedDriver(profile);
   return profile;
 }
+
+/** Replaces every `public.is_admin()` RLS check (migrations 023-026). */
+export function assertAdmin(profile: Profile): void {
+  if (profile.role !== "admin") throw new ApiError(403, "Admins only.");
+}
+
+export async function requireAdmin(): Promise<Profile> {
+  const profile = await requireProfile();
+  assertAdmin(profile);
+  return profile;
+}

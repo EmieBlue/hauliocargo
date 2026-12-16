@@ -19,7 +19,7 @@ import { ApiError, assertVerifiedDriver, type Profile } from "./auth";
  * PostgREST's `.select(JOB_COLUMNS)` could.
  */
 
-const JOB_COLUMNS_SQL = `
+export const JOB_COLUMNS_SQL = `
   id, pickup_location, dropoff_location, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng,
   scheduled_for, cargo_description, vehicle_category, vehicle_size, loading_assistants,
   cargo_photo_url, distance_km::float8 as distance_km, estimated_price::float8 as estimated_price,

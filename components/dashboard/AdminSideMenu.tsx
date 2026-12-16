@@ -3,9 +3,9 @@
 import { ClipboardCheck, LayoutDashboard, Menu, Shield, Truck, Users, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { getSessionProfile } from "@/lib/auth";
 import { cn } from "@/lib/cn";
 import { ROUTES } from "@/lib/site";
-import { getClient } from "@/lib/supabase";
 
 const INK_MENU = "#141518";
 const AMBER = "#f0b429";
@@ -36,22 +36,9 @@ export function AdminSideMenu({ activeSection }: { activeSection: AdminSection }
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   useEffect(() => {
-    const supabase = getClient();
-    if (!supabase) return;
-
     let cancelled = false;
-    supabase.auth.getUser().then(({ data }) => {
-      const userId = data.user?.id;
-      if (!userId || cancelled) return;
-
-      supabase
-        .from("profiles")
-        .select("first_name, last_name")
-        .eq("id", userId)
-        .single()
-        .then(({ data: profile }) => {
-          if (!cancelled && profile) setName(`${profile.first_name} ${profile.last_name}`.trim());
-        });
+    getSessionProfile().then((profile) => {
+      if (!cancelled && profile) setName(`${profile.firstName} ${profile.lastName}`.trim());
     });
 
     return () => {
