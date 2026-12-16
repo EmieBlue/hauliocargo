@@ -1,5 +1,6 @@
 "use client";
 
+import { useUser } from "@clerk/nextjs";
 import { AnimatePresence, motion } from "framer-motion";
 import { Clock, Loader2, MapPin, Truck, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
@@ -782,18 +783,13 @@ function LocationShareToggle({
  * tokens here instead of that page's cream palette.
  */
 function ChatThread({ bookingId }: { bookingId: string }) {
-  const [userId, setUserId] = useState<string | null>(null);
+  const { user } = useUser();
+  const userId = user?.id ?? null;
   const [messages, setMessages] = useState<MessageRow[] | null>(null);
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const supabase = getClient();
-    if (!supabase) return;
-    supabase.auth.getUser().then(({ data }) => setUserId(data.user?.id ?? null));
-  }, []);
 
   useEffect(() => {
     let cancelled = false;

@@ -116,8 +116,12 @@ export async function fetchJobForViewer(profile: Profile, bookingId: string): Pr
   return (rows[0] as JobRow) ?? null;
 }
 
-/** Shared by the contact/vehicle/rating checks below — all of them need to know who's actually on the booking before saying anything about it. */
-async function fetchBookingParties(bookingId: string): Promise<{ customer_id: string; driver_id: string | null; status: BookingStatus }> {
+/**
+ * Shared by the contact/vehicle/rating checks below (and, exported, by the
+ * messages/location routes and `/api/pusher/auth`) — all of them need to
+ * know who's actually on the booking before saying anything about it.
+ */
+export async function fetchBookingParties(bookingId: string): Promise<{ customer_id: string; driver_id: string | null; status: BookingStatus }> {
   const rows = await sql`select customer_id, driver_id, status from public.bookings where id = ${bookingId}`;
   if (rows.length === 0) throw new ApiError(404, "Booking not found.");
   return rows[0] as { customer_id: string; driver_id: string | null; status: BookingStatus };
@@ -381,4 +385,42 @@ export async function fetchDriverRatingSummary(driverId: string): Promise<{ aver
   if (rows.length === 0) return { average: null, count: 0 };
   const average = rows.reduce((sum, row) => sum + (row.stars as number), 0) / rows.length;
   return { average, count: rows.length };
+}
+
+// ---------------------------------------------------------------------------
+// Live location — replaces supabase/028_booking_live_location.sql, pushed
+// over Pusher instead of Supabase Realtime (see lib/server/pusher.ts).
+// ---------------------------------------------------------------------------
+
+export type LocationPing = { lat: number; lng: number; recorded_at: string };
+
+/** Party or admin, same three-way shape as the original SELECT policy. */
+export async function fetchLatestLocationForViewer(profile: Profile, bookingId: string): Promise<LocationPing | null> {
+  const { customer_id, driver_id } = await fetchBookingParties(bookingId);
+  const isParty = profile.userId === customer_id || (driver_id !== null && profile.userId === driver_id);
+  if (!isParty && profile.role !== "admin") throw new ApiError(403, "Not authorized for this booking.");
+
+  const rows = await sql`
+    select lat, lng, recorded_at from public.booking_locations
+    where booking_id = ${bookingId} order by recorded_at desc limit 1
+  `;
+  return (rows[0] as LocationPing) ?? null;
+}
+
+/**
+ * Only the booking's own assigned driver — same `driver_id = auth.uid()`
+ * check the original insert policy made, no separate verified-driver check
+ * (the original never re-checked that either, and only a verified driver
+ * could have become `driver_id` in the first place via `acceptJob`).
+ */
+export async function insertLocationPing(driverId: string, bookingId: string, lat: number, lng: number): Promise<LocationPing> {
+  const { driver_id } = await fetchBookingParties(bookingId);
+  if (driver_id !== driverId) throw new ApiError(403, "Not authorized for this booking.");
+
+  const rows = await sql`
+    insert into public.booking_locations (booking_id, lat, lng)
+    values (${bookingId}, ${lat}, ${lng})
+    returning lat, lng, recorded_at
+  `;
+  return rows[0] as LocationPing;
 }

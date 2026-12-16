@@ -1,6 +1,8 @@
 "use client";
 
 import type { AuthResult } from "./auth";
+import { apiFetch } from "./apiFetch";
+import { getPusherClient } from "./pusherClient";
 import { authEnabled, getClient } from "./supabase";
 
 export type BookingType = "move" | "send" | "receive";
@@ -31,25 +33,6 @@ export type BookingFields = {
 };
 
 const NOT_CONFIGURED = "Booking is not available yet. Please check back shortly.";
-
-/**
- * Every booking-lifecycle function below talks to the Neon-backed API
- * routes under `app/api/bookings/**` instead of Supabase directly — the
- * routes already reply in this exact `{ok:true,data}|{ok:false,message}`
- * shape (see `lib/server/http.ts`'s `handle()`), so this just forwards it.
- */
-async function apiFetch<T>(input: string, init?: RequestInit): Promise<AuthResult<T>> {
-  try {
-    const res = await fetch(input, {
-      ...init,
-      headers: { "Content-Type": "application/json", ...init?.headers },
-    });
-    return (await res.json()) as AuthResult<T>;
-  } catch (error) {
-    console.error(`request to ${input} failed`, error);
-    return { ok: false, message: "That didn't go through. Please try again." };
-  }
-}
 
 /**
  * Saves a booking request against the signed-in customer. Same shape used by
@@ -397,59 +380,36 @@ export async function fetchMatchedDriverVehicle(bookingId: string): Promise<Auth
 export type LocationPing = { lat: number; lng: number; recorded_at: string };
 
 /** The assigned driver reporting their current position for a job that's
- * in progress — RLS (028) only allows this for that booking's own driver. */
+ * in progress — `lib/server/bookings.ts`'s `insertLocationPing` only allows
+ * this for that booking's own driver (replacing supabase/028's RLS). */
 export async function reportLocation(bookingId: string, lat: number, lng: number): Promise<AuthResult> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const { error } = await supabase.from("booking_locations").insert({ booking_id: bookingId, lat, lng });
-  if (error) {
-    console.error("report location failed", error);
-    return { ok: false, message: "Couldn't share your location. Please try again." };
-  }
-  return { ok: true, data: undefined };
+  return apiFetch(`/api/bookings/${bookingId}/location`, {
+    method: "POST",
+    body: JSON.stringify({ lat, lng }),
+  });
 }
 
 /** The most recent ping for a booking, if any — the initial position shown
- * before any Realtime event arrives. */
+ * before any Pusher event arrives. */
 export async function fetchLatestLocation(bookingId: string): Promise<AuthResult<LocationPing | null>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  const { data, error } = await supabase
-    .from("booking_locations")
-    .select("lat, lng, recorded_at")
-    .eq("booking_id", bookingId)
-    .order("recorded_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (error) {
-    console.error("fetch latest location failed", error);
-    return { ok: false, message: "Couldn't load the live position." };
-  }
-  return { ok: true, data: (data as LocationPing | null) ?? null };
+  return apiFetch<LocationPing | null>(`/api/bookings/${bookingId}/location`);
 }
 
-/** Live new-ping updates for one booking, via Supabase Realtime (migration
- * 028 adds booking_locations to the supabase_realtime publication) — same
- * shape as lib/messages.ts's subscribeToMessages. */
+/** Live new-ping updates for one booking, via a Pusher private channel —
+ * the route that writes a ping triggers this same event server-side right
+ * after its insert (see `lib/server/pusher.ts`'s `triggerNewLocation`),
+ * same shape as lib/messages.ts's subscribeToMessages. */
 export function subscribeToLocation(bookingId: string, onInsert: (ping: LocationPing) => void): () => void {
-  const supabase = getClient();
-  if (!supabase) return () => {};
+  const pusher = getPusherClient();
+  if (!pusher) return () => {};
 
-  const channel = supabase
-    .channel(`booking-location:${bookingId}`)
-    .on(
-      "postgres_changes",
-      { event: "INSERT", schema: "public", table: "booking_locations", filter: `booking_id=eq.${bookingId}` },
-      (payload) => onInsert(payload.new as LocationPing),
-    )
-    .subscribe();
+  const channelName = `private-booking-${bookingId}-location`;
+  const channel = pusher.subscribe(channelName);
+  channel.bind("location:new", onInsert);
 
   return () => {
-    supabase.removeChannel(channel);
+    channel.unbind("location:new", onInsert);
+    pusher.unsubscribe(channelName);
   };
 }
 
