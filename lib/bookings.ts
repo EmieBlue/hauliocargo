@@ -3,7 +3,6 @@
 import type { AuthResult } from "./auth";
 import { apiFetch } from "./apiFetch";
 import { getPusherClient } from "./pusherClient";
-import { authEnabled, getClient } from "./supabase";
 
 export type BookingType = "move" | "send" | "receive";
 
@@ -31,8 +30,6 @@ export type BookingFields = {
   cargoWeightKg?: number | null;
   cargoVolumeM3?: number | null;
 };
-
-const NOT_CONFIGURED = "Booking is not available yet. Please check back shortly.";
 
 /**
  * Saves a booking request against the signed-in customer. Same shape used by
@@ -82,34 +79,21 @@ export async function uploadCargoPhoto(file: File): Promise<AuthResult<string>> 
 export type CargoAnalysis = { category: string | null; size: string | null };
 
 /**
- * Sends a cargo photo to the `analyze-cargo` Supabase Edge Function, which
- * holds the Anthropic API key server-side and returns a suggested cargo
- * category and truck size — see supabase/functions/analyze-cargo/index.ts
- * for why this can't happen directly from the browser the way Mapbox's
- * calls do.
+ * Sends a cargo photo to `/api/cargo-photos/analyze`, which holds the
+ * Anthropic API key server-side and returns a suggested cargo category and
+ * truck size — see lib/server/cargoAnalysis.ts for why this can't happen
+ * directly from the browser the way Mapbox's calls do.
  */
 export async function analyzeCargoPhoto(file: File): Promise<AuthResult<CargoAnalysis>> {
-  if (!authEnabled) return { ok: false, message: NOT_CONFIGURED };
-  const supabase = getClient();
-  if (!supabase) return { ok: false, message: NOT_CONFIGURED };
-
-  let base64: string;
   try {
-    base64 = await fileToBase64(file);
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch("/api/cargo-photos/analyze", { method: "POST", body: form });
+    return (await res.json()) as AuthResult<CargoAnalysis>;
   } catch (error) {
-    console.error("cargo photo read failed", error);
-    return { ok: false, message: "Couldn't read that photo. Please choose a size manually." };
-  }
-
-  const { data, error } = await supabase.functions.invoke("analyze-cargo", {
-    body: { image: base64, mimeType: file.type },
-  });
-  if (error) {
     console.error("cargo analysis failed", error);
     return { ok: false, message: "SmartLoad couldn't look at that photo. Please choose a size manually." };
   }
-
-  return { ok: true, data: data as CargoAnalysis };
 }
 
 // ---------------------------------------------------------------------------
@@ -401,18 +385,4 @@ export function subscribeToLocation(bookingId: string, onInsert: (ping: Location
     channel.unbind("location:new", onInsert);
     pusher.unsubscribe(channelName);
   };
-}
-
-/** Strips the `data:image/...;base64,` prefix FileReader adds — the edge function wants raw base64. */
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      const commaIndex = result.indexOf(",");
-      resolve(commaIndex === -1 ? result : result.slice(commaIndex + 1));
-    };
-    reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
-    reader.readAsDataURL(file);
-  });
 }

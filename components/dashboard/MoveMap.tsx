@@ -5,7 +5,6 @@ import "mapbox-gl/dist/mapbox-gl.css";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import { straightLineKm } from "@/lib/pricing";
-import { getClient } from "@/lib/supabase";
 
 const TOKEN = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN;
 if (TOKEN) mapboxgl.accessToken = TOKEN;
@@ -84,25 +83,26 @@ function updatePinCard(pinEl: HTMLDivElement, point: LocationPoint, label: strin
   `;
 }
 
-// Truck-aware route + distance, via the `calculate-route` Supabase Edge
-// Function (OpenRouteService's driving-hgv profile) — see that function's
-// comment for why this isn't a direct Mapbox Directions call like it used
-// to be. Falls back to null (the caller uses straight-line distance) if the
-// function errors or isn't configured yet, same as the old Mapbox call did.
+// Truck-aware route + distance, via `/api/route` (OpenRouteService's
+// driving-hgv profile) — see lib/server/routing.ts for why this isn't a
+// direct Mapbox Directions call like it used to be. Falls back to null (the
+// caller uses straight-line distance) if the call errors or isn't
+// configured yet, same as the old Mapbox call did.
 async function fetchRoute(
   a: [number, number],
   b: [number, number],
 ): Promise<{ coordinates: [number, number][]; distanceKm: number } | null> {
-  const supabase = getClient();
-  if (!supabase) return null;
   try {
-    const { data, error } = await supabase.functions.invoke("calculate-route", {
-      body: { pickup: a, dropoff: b },
+    const res = await fetch("/api/route", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pickup: a, dropoff: b }),
     });
-    if (error || !data) return null;
-    const coordinates = data.coordinates;
-    if (!Array.isArray(coordinates) || typeof data.distanceKm !== "number") return null;
-    return { coordinates, distanceKm: data.distanceKm };
+    const result = await res.json();
+    if (!result.ok || !result.data) return null;
+    const coordinates = result.data.coordinates;
+    if (!Array.isArray(coordinates) || typeof result.data.distanceKm !== "number") return null;
+    return { coordinates, distanceKm: result.data.distanceKm };
   } catch {
     return null;
   }

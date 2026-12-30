@@ -47,9 +47,9 @@ const CATEGORY_ICONS: LucideIcon[] = [Truck, Truck, Box, Forklift];
 // Sentence-case display labels + short card copy, local to this page only.
 // CARGO_CATEGORIES' own `title`/`body` stay exactly as they are in
 // lib/site.ts — that `title` string is validated by a Postgres check
-// constraint and mirrored in the analyze-cargo Edge Function, so renaming it
-// there would be a real backend change, not a cosmetic one. This is a
-// display-only relabeling for this one page.
+// constraint and matched against by lib/server/cargoAnalysis.ts, so
+// renaming it there would be a real backend change, not a cosmetic one.
+// This is a display-only relabeling for this one page.
 const CATEGORY_DISPLAY: Record<Category, string> = {
   "Household Moves": "Household moves",
   "Furniture & Appliances": "Furniture & appliances",

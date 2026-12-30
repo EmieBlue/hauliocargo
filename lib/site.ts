@@ -147,9 +147,9 @@ export const CARGO_CATEGORIES = [
  * user sent) rather than relative labels — a 20ft truck is a 20ft truck
  * regardless of what's being moved, so the size itself stays the same
  * across every cargo category; only the caption next to it changes (see
- * `TRUCK_SIZE_GUIDE` below). Mirrored in
- * `supabase/functions/analyze-cargo/index.ts` (Deno can't import this file
- * directly) — keep both in sync if these ever change.
+ * `TRUCK_SIZE_GUIDE` below). Imported directly by
+ * `lib/server/cargoAnalysis.ts` for SmartLoad's own prompt/parse, so no
+ * separate list to keep in sync there anymore.
  */
 export const TRUCK_SIZES = [
   { title: "10ft" },
